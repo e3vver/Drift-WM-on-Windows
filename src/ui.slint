@@ -1,0 +1,386 @@
+import "fonts/Unbounded-400.ttf";
+import "fonts/Unbounded-600.ttf";
+import { ListView, AboutSlint, Palette } from "std-widgets.slint";
+
+export struct Tile {
+    title: string, icon: image, px: float, py: float, w: float, h: float, pinned: bool, index: int,
+}
+component T inherits Text {
+    font-size:11.5px; color:#f6f6fa; vertical-alignment:center; overflow:elide;
+}
+component Note inherits T { color:#bdbdc6; font-size:10.5px; }
+component Head inherits T { font-weight:600; font-size:15px; }
+component Panel inherits Rectangle {
+    border-radius:14px; border-width:1px; border-color:#ffffff20; background:#101013b0;
+}
+component B inherits Rectangle {
+    in property<string> label;
+    in property<image> icon;
+    in property<bool> primary;
+    in property<bool> flat;
+    in property<bool> selected;
+    in property<bool> enabled:true;
+    in property<bool> nav;
+    callback click();
+    min-width:34px; preferred-height:36px; border-radius:9px; border-width:1px;
+    border-color:focus.has-focus ? #fff : flat || primary ? transparent : selected ? #ffffff60 : #ffffff27;
+    background:primary ? tap.pressed ? #bcbcc3 : tap.has-hover ? #dedee5 : #f6f6f8 :
+        tap.pressed ? #ffffff34 : tap.has-hover ? #ffffff20 : selected ? #ffffff19 : flat ? transparent : #111114aa;
+    opacity:enabled ? 1 : 0.4;
+    animate background {duration:100ms;}
+    accessible-role:button; accessible-label:label; forward-focus:focus;
+    focus:=FocusScope {
+        enabled:root.enabled;
+        key-pressed(e)=>{if e.text==" " || e.text==Key.Return {root.click();return accept;}return reject;}
+    }
+    if root.nav && root.selected: Rectangle{x:0;width:3px;height:17px;border-radius:2px;background:white;}
+    if root.nav: Image{x:13px;width:18px;height:18px;source:root.icon;colorize:root.selected ? white : #bbbbc4;}
+    if root.nav: T{x:41px;width:parent.width - 46px;text:root.label;font-size:11px;color:root.selected ? white : #ceced4;}
+    if !root.nav: HorizontalLayout {width:100%;height:100%;alignment:center;spacing:8px;
+        if root.icon.width>0: Rectangle{width:16px;
+            Image{width:16px;height:16px;source:root.icon;colorize:root.primary ? #101013 : #efeff3;}
+        }
+        if root.label!="": T{text:root.label;font-size:10.5px;font-weight:root.primary ? 600 : 400;color:root.primary ? #101013 : #f8f8fa;}
+    }
+    tap:=TouchArea{enabled:root.enabled;mouse-cursor:pointer;clicked=>{root.click();}}
+}
+component Toggle inherits Rectangle {
+    in property<bool> on;
+    in property<string> label;
+    callback click();
+    width:36px;height:20px;border-radius:10px;
+    background:on ? #f5f5f7 : #48484f;
+    border-width:1px;border-color:f.has-focus ? #a6baff : transparent;
+    accessible-role:checkbox;accessible-checked:on;accessible-label:label;forward-focus:f;
+    f:=FocusScope{key-pressed(e)=>{if e.text==" " || e.text==Key.Return {root.click();return accept;}return reject;}}
+    Rectangle{width:14px;height:14px;x:root.on ? 19px : 3px;border-radius:7px;background:root.on ? #141416 : #eee;animate x{duration:110ms;easing:ease-out;}}
+    TouchArea{mouse-cursor:pointer;clicked=>{root.click();}}
+}
+component Setting inherits Rectangle {
+    in property<string> label;
+    in property<string> sub;
+    in property<[string]> options;
+    in property<int> selected;
+    in property<bool> on;
+    in property<bool> last;
+    in property<length> control: 310px;
+    callback change(int);
+    in property<bool> dense;
+    in property<bool> locked;
+    height:dense ? 60px : 74px;
+    T{x:0;y:parent.height/2 - 24px;height:24px;width:parent.width - root.control - 10px;text:root.label;font-weight:600;}
+    Note{x:0;y:parent.height/2 - 1px;height:24px;width:parent.width - root.control - 8px;text:root.sub;font-size:10px;}
+    if root.options.length==0: Toggle{x:parent.width - self.width;on:root.on;label:root.label;click=>{root.change(!root.on ? 1 : 0);}}
+    if root.options.length>0: Rectangle{
+        x:parent.width - root.control;width:root.control;height:37px;border-radius:9px;border-width:1px;
+        background:#070709bb;border-color:#ffffff22;
+        HorizontalLayout{padding:3px;spacing:2px;
+            for label[i] in root.options:B{label:label;flat:true;enabled:!root.locked;selected:root.selected==i;click=>{root.change(i);}}
+        }
+    }
+    if !root.last:Rectangle{x:0;y:parent.height - 1px;width:parent.width;height:1px;background:#ffffff15;}
+}
+component Hint inherits Rectangle {
+    in property<string> action;
+    in property<string> keys;
+    in property<image> icon;
+    height:42px;
+    Image{x:0;width:21px;height:21px;source:root.icon;colorize:#ceced7;}
+    Note{x:31px;y:1px;height:18px;width:parent.width - 32px;text:root.action;font-size:10px;}
+    T{x:31px;y:20px;height:19px;width:parent.width - 32px;text:root.keys;font-size:10.5px;}
+}
+component Map inherits Panel {
+    in property<[Tile]> tiles;
+    in property<Tile> view;
+    in property<float> extent-x;
+    in property<float> extent-y;
+    in property<string> coords;
+    in property<image> dots;
+    in property<int> style;
+    in property<bool> running;
+    callback choose(int);
+    clip:true;
+    background:root.style==2 ? #0e1723a0 : #09090b88;
+    if root.style!=3:Image {width:100%;height:100%;source:root.dots;image-fit:fill;opacity:0.8;}
+    Rectangle {
+        x:22px; y:42px; width:parent.width - 44px;height:parent.height - 84px;
+        private property<length> ratio:min(self.width/max(1,root.extent-x), self.height/max(1,root.extent-y));
+        frame:=Rectangle{
+            x:(parent.width - self.width)/2; y:(parent.height - self.height)/2;
+            width:root.extent-x * parent.ratio; height:root.extent-y * parent.ratio;
+            Rectangle{
+                x:root.view.px * frame.width - 4px;y:root.view.py * frame.height - 4px;
+                width:root.view.w * frame.width + 8px;height:root.view.h * frame.height + 8px;
+                background:#ffffff0a;border-color:#ffffff80;border-radius:10px;border-width:1.2px;
+            }
+            for tile in root.tiles: Rectangle{
+                x:tile.px * frame.width;y:tile.py * frame.height;
+                width:max(4px,tile.w * frame.width);height:max(4px,tile.h * frame.height);
+                border-radius:7px;border-width:1px;border-color:hit.has-hover ? white : #ffffff4a;
+                background:hit.has-hover ? #424248 : #26262bf8;clip:true;
+                if self.height>36px && self.width>62px:Rectangle{
+                    x:0;y:0;width:parent.width;height:18px;background:#ffffff0d;
+                    for k[i] in [0,1,2]: Rectangle{x:8px+i*7px;width:3px;height:3px;background:#85858e;border-radius:2px;}
+                }
+                if self.height>58px && self.width>46px:Image{
+                    y:(parent.height - self.height)/2 + (parent.height>100px ? -4px : 6px);
+                    width:32px;height:32px;source:tile.icon;
+                }
+                if self.height>100px && self.width>96px:T{
+                    x:10px;y:parent.height/2 + 18px;height:19px;width:parent.width - 20px;
+                    text:tile.title;font-size:10px;horizontal-alignment:center;
+                }
+                hit:=TouchArea{enabled:root.running;mouse-cursor:pointer;clicked=>{root.choose(tile.index);}}
+            }
+            if root.tiles.length==0:T{text:"Откройте окно приложения";horizontal-alignment:center;color:#c9c9d0;}
+        }
+    }
+    Note{x:16px;y:13px;height:18px;text:root.coords;}
+    Note{x:parent.width - self.preferred-width - 16px;y:13px;height:18px;text:"Окон на холсте   " + root.tiles.length;}
+    Note{x:16px;y:parent.height - 33px;height:20px;
+        text:root.running ? "Выберите окно на карте, чтобы перейти к нему" : "На паузе. Исходное расположение восстановлено.";}
+}
+export component App inherits Window {
+    init => { Palette.color-scheme = ColorScheme.dark; }
+    title:"EverWM";icon:@image-url("icons/ever.png");background:#0c0c0f;
+    preferred-width:1040px;preferred-height:662px;min-width:924px;min-height:604px;
+    default-font-family:"Unbounded";default-font-size:11px;
+    in property<image> sky;
+    in property<image> dots;
+    in property<[Tile]> tiles;
+    in property<[Tile]> windows;
+    in property<Tile> viewport;
+    in property<float> ex:1920;
+    in property<float> ey:1080;
+    in property<string> coords:"X   0       Y   0       100%";
+    in property<string> alert;
+    in property<bool> startup;
+    in property<bool> running:true;
+    in property<bool> desktop:true;
+    in property<bool> alt:true;
+    in property<bool> smooth:true;
+    in property<int> speed:1;
+    in property<int> pan-speed:1;
+    in property<int> style;
+    in property<int> dock;
+    in property<int> taskbar;
+    in-out property<int> page;
+    private property<[string]> pages:["Пространство","Окна","Панель задач","Управление","О программе"];
+    callback act(string,int);
+    in-out property<bool> awake;
+    callback tick();
+    Timer{interval:125ms;running:root.awake;triggered=>{root.tick();}}
+    Image{width:100%;height:100%;source:root.sky;image-fit:fill;}
+    Rectangle {width:100%;height:100%;background:#10101555;}
+    Rectangle{x:0;y:0;width:192px;height:root.height;background:#0a0a0cf2;
+        Image{x:16px;y:19px;width:38px;height:38px;source:@image-url("icons/ever.svg");}
+        Head{x:61px;y:18px;height:39px;text:"EverWM";font-size:14px;}
+        Rectangle{x:parent.width - 1px;width:1px;height:100%;background:#ffffff14;}
+        for title[i] in root.pages: B{
+            x:12px;y:82px+i*46px;width:parent.width - 24px;height:40px;nav:true;flat:true;
+            label:title;selected:root.page==i;
+            icon:[@image-url("icons/canvas.svg"),@image-url("icons/layers.svg"),@image-url("icons/bar.svg"),@image-url("icons/settings.svg"),@image-url("icons/info.svg")][i];
+            click=>{root.page=i;root.act("scan",0);}
+        }
+        B{x:12px;y:parent.height - 104px;height:39px;width:parent.width - 24px;label:"В трей";nav:true;flat:true;icon:@image-url("icons/tray.svg");click=>{root.act("tray",0);}}
+        B{x:12px;y:parent.height - 59px;height:39px;width:parent.width - 24px;label:"Выход";nav:true;flat:true;icon:@image-url("icons/power.svg");click=>{root.act("quit",0);}}
+    }
+    HorizontalLayout{x:218px;y:17px;width:root.width - 244px;height:42px;spacing:13px;
+        Head{text:root.pages[root.page];font-size:21px;horizontal-stretch:1;}
+        Note{text:root.running ? "Включено" : "На паузе";}
+        Rectangle{width:36px;Toggle{on:root.running;label:"Управление окнами";click=>{root.act("toggle",0);}}}
+    }
+    body:=Rectangle {
+        x:218px;y:80px;width:root.width - 244px;height:root.height - 104px - (root.alert=="" ? 0px : 30px);
+        if root.page==0:VerticalLayout{spacing:18px;
+            Map{tiles:root.tiles;view:root.viewport;extent-x:root.ex;extent-y:root.ey;running:root.running;
+                coords:root.coords;dots:root.dots;style:root.style;vertical-stretch:1;choose(i)=>{root.act("focus",i);}}
+            HorizontalLayout {height:38px;spacing:10px;
+                B{label:"К началу";width:133px;icon:@image-url("icons/home.svg");click=>{root.act("home",0);}}
+                Rectangle{horizontal-stretch:1;}
+                Note{text:"Ctrl + Alt + O";}
+                B{label:"Открыть обзор";width:178px;primary:true;enabled:root.running;icon:@image-url("icons/canvas.svg");click=>{root.act("overview",0);}}
+            }
+            Rectangle{height:1px;background:#ffffff20;}
+            HorizontalLayout {height:43px;spacing:8px;
+                Hint{action:"Перемещение";keys:root.desktop ? "Зажмите колесо" : root.alt ? "Alt + средняя кнопка" : "Ctrl + Alt + Shift + стрелки";icon:@image-url("icons/pan.svg");}
+                Hint{action:"Масштаб";keys:root.desktop ? "Крутите колесо" : root.alt ? "Alt + колесо" : "В обзоре — колесо";icon:@image-url("icons/zoom.svg");}
+                Hint{action:"Вернуть все окна";keys:"Ctrl + Alt + Home";icon:@image-url("icons/keyb.svg");}
+            }
+        }
+        if root.page==1:VerticalLayout{spacing:13px;
+            HorizontalLayout{height:38px;spacing:8px;
+                Note{text:"Закреплённые окна остаются на месте при перемещении.";horizontal-stretch:1;}
+                B{label:"Обновить";width:108px;click=>{root.act("scan",0);}}
+            }
+            if root.windows.length==0:Panel{T{text:"Нет доступных окон";horizontal-alignment:center;}}
+            if root.windows.length>0:ListView{
+                for item in root.windows:Rectangle{height:66px;
+                    Panel{x:0;y:0;width:parent.width - 8px;height:58px;border-radius:11px;
+                        Image{x:15px;width:26px;height:26px;source:item.icon;}
+                        T{x:54px;width:parent.width - 326px;text:item.title;font-size:10.5px;}
+                        B{x:parent.width - 261px;width:133px;height:34px;label:item.pinned ? "Открепить" : "Закрепить";icon:@image-url("icons/pin.svg");selected:item.pinned;enabled:root.running;click=>{root.act("pin",item.index);}}
+                        B{x:parent.width - 118px;width:106px;height:34px;label:"Перейти";enabled:root.running;click=>{root.act("focus",item.index);}}
+                    }
+                }
+            }
+        }
+        if root.page==2:VerticalLayout{spacing:16px;
+            Panel{height:196px;
+                Setting{dense:true;x:20px;y:7px;width:parent.width - 40px;label:"Панель Windows";
+                    locked:root.dock!=0;sub:root.dock!=0 ? "Скрыта, пока включена панель EverWM." : root.taskbar==2 ? "Скрывать даже при наведении на край." : root.taskbar==1 ? "Для показа подведите курсор к нижнему краю." : "Оставить настройки Windows.";options:["Система","Авто","Скрыть"];selected:root.dock!=0 ? 2 : root.taskbar;change(i)=>{root.act("hide",i);}}
+                Setting{dense:true;x:20px;y:67px;width:parent.width - 40px;label:"Панель EverWM";
+                    sub:"Поверх холста и обзора. Стрелка открывает трей.";options:["Выкл.","Док","Компакт"];selected:root.dock;change(i)=>{root.act("dock",i);}}
+                Setting{dense:true;x:20px;y:127px;width:parent.width - 40px;last:true;control:50px;label:"Запуск при входе в Windows";sub:"Сразу в трей, без окна настроек.";on:root.startup;change(i)=>{root.act("startup",i);}}
+            }
+            Panel {vertical-stretch:1;clip:true;
+                Head{x:20px;y:16px;height:30px;text:"Оформление обзора";}
+                Setting{x:20px;y:50px;width:parent.width - 40px;label:"Фон холста";last:true;control:342px;
+                    sub:root.style==0 ? "Включая живые обои EverEngine" : "При уменьшении масштаба";options:["Обои","Графит","Сумерки","Чистый"];selected:root.style;change(i)=>{root.act("style",i);}}
+                Rectangle{x:20px;y:130px;width:parent.width - 40px;height:parent.height - 150px;border-radius:10px;clip:true;background:root.style==2 ? #131b27 : #101012;
+                    if root.style==0: Image{width:100%;height:100%;source:root.sky;image-fit:cover;}
+                    if root.style==1 || root.style==2: Image{width:100%;height:100%;source:root.dots;image-fit:cover;}
+                    if root.dock!=0:Rectangle {
+                        width:root.dock==1 ? 372px : 292px;height:root.dock==1 ? 68px : 52px;border-radius:root.dock==1 ? 22px : 26px;
+                        border-width:1px;border-color:#595a68;background:@linear-gradient(180deg,#252631,#101116);
+                        HorizontalLayout{padding:8px;spacing:4px;
+                            for icon[i] in [@image-url("icons/ever.svg"),@image-url("icons/layers.svg"),@image-url("icons/desktop.svg"),@image-url("icons/library.svg")]:Rectangle{
+                                border-radius:14px;background:hit.has-hover ? #454653 : i==0 ? #34343e : transparent;
+                                animate background{duration:130ms;}
+                                Image{width:(root.dock==1 ? 32px : 24px)*(hit.pressed ? 0.9 : hit.has-hover ? 1.25 : 1);height:self.width;source:i>0 && root.windows.length>=i ? root.windows[i - 1].icon : icon;animate width{duration:140ms;easing:ease-out;}}
+                                hit:=TouchArea{}
+                            }
+                            Rectangle{width:1px;background:#454652;}
+                            Rectangle{width:27px;Image{width:20px;height:20px;source:@image-url("icons/up.svg");}}
+                            Rectangle{width:root.dock==1 ? 69px : 54px;
+                                T{width:100%;height:20px;y:root.dock==1 ? 7px : 8px;text:"12:48";horizontal-alignment:center;font-size:13px;}
+                                if root.dock==1:Note{width:100%;y:27px;height:18px;text:"19.12";horizontal-alignment:center;font-size:10px;}
+                            }
+                        }
+                    }
+                    if root.dock==0:Image{width:40px;height:40px;source:@image-url("icons/ever.svg");opacity:0.65;}
+                }
+            }
+            Note{height:18px;text:"Ctrl + Alt + F10 открывает настройки, даже когда системная панель скрыта.";}
+        }
+        if root.page==4:Panel{
+            Image{y:42px;width:76px;height:76px;source:@image-url("icons/ever.svg");}
+            Head{y:134px;height:32px;text:"EverWM";font-size:23px;}
+            Note{y:178px;height:20px;text:"0.2.4   ·   Rust   /   Win32   /   DirectComposition";}
+            T{y:225px;height:22px;text:"Бесконечное рабочее пространство для Windows";}
+            Note{y:257px;height:22px;text:"Unbounded   ·   SIL Open Font License 1.1";}
+            AboutSlint{y:parent.height - 152px;width:295px;height:119px;}
+        }
+        if root.page==3:VerticalLayout{spacing:14px;
+            Panel{height:314px;
+                Setting{dense:true;x:20px;y:7px;width:parent.width - 40px;control:50px;label:"Мышь на рабочем столе";sub:"Зажмите колесо и тяните мышь даже за край экрана.";on:root.desktop;change(i)=>{root.act("desktop",i);}}
+                Setting{dense:true;x:20px;y:67px;width:parent.width - 40px;control:50px;label:"Alt поверх окон";sub:"Зажмите Alt и колесо, затем двигайте мышь. Alt + прокрутка меняет масштаб.";on:root.alt;change(i)=>{root.act("alt",i);}}
+                Setting{dense:true;x:20px;y:127px;width:parent.width - 40px;control:336px;label:"Скорость перемещения";sub:"Относительно скорости мыши в Windows";options:["0,75×","1×","1,25×","1,5×","2×","3×"];selected:root.pan-speed;change(i)=>{root.act("pan",i);}}
+                Setting{dense:true;x:20px;y:187px;width:parent.width - 40px;control:50px;label:"Плавный масштаб";sub:"Сглаживать переходы при прокрутке.";on:root.smooth;change(i)=>{root.act("smooth",i);}}
+                Setting{dense:true;x:20px;y:247px;width:parent.width - 40px;control:336px;label:"Шаг зума";sub:"За одно деление колеса";options:["×1,06","×1,12","×1,18"];selected:root.speed;last:true;change(i)=>{root.act("speed",i);}}
+            }
+            Panel{vertical-stretch:1;
+                for desc[i] in ["Открыть или закрыть обзор","Рассмотреть окно в оригинале","Перейти к масштабу 100%","Сдвинуть холст","Вернуть все окна","Отменить изменения в обзоре"]:Rectangle{
+                    x:20px;y:8px+i*(parent.height - 16px)/6;width:parent.width - 40px;height:(parent.height - 16px)/6;
+                    Note{x:0;text:desc;}
+                    T{x:parent.width - self.preferred-width;text:["Ctrl + Alt + O","Удерживайте ПКМ над окном","Ctrl + Alt + 0","Ctrl + Alt + Shift + стрелки","Ctrl + Alt + Home","Esc  /  ПКМ на фоне"][i];font-size:10.5px;}
+                }
+            }
+        }
+    }
+    if root.alert!="": T{x:218px;y:root.height - 42px;width:body.width;height:30px;text:root.alert;color:#ffcd96;font-size:10.5px;}
+}
+
+component MenuAction inherits Rectangle {
+    in property<string> label;
+    in property<image> glyph;
+    in property<bool> warn;
+    in property<bool> link;
+    in property<bool> chosen;
+    callback trigger();
+    callback highlight();
+    height:40px;border-radius:9px;
+    background:warn ? touch.pressed ? #ff677849 : chosen ? #ff657b2d : #f6516810
+                    : touch.pressed ? #ffffff24 : chosen ? #ffffff14 : transparent;
+    animate background{duration:90ms;}
+    accessible-role:button;accessible-label:label;
+    Image{x:12px;width:18px;height:18px;source:root.glyph;colorize:root.warn ? #ff8191 : root.chosen ? #ffffff : #c3c4cf;}
+    T{x:42px;width:parent.width - 55px;text:root.label;color:root.warn ? #ff8595 : #f2f2f8;font-size:11.5px;}
+    if root.link:Image{x:parent.width - 27px;width:14px;height:14px;source:@image-url("icons/link.svg");opacity:root.chosen ? 0.9 : 0.4;animate opacity{duration:95ms;}}
+    touch:=TouchArea{
+        mouse-cursor:pointer;
+        changed has-hover=>{if(self.has-hover){root.highlight();}}
+        clicked=>{root.trigger();}
+    }
+}
+
+export component DockPopup inherits Window{
+    title:"EverWM.Context.v1";
+    no-frame:true;always-on-top:true;background:#18181e;
+    default-font-family:"Unbounded";default-font-size:11px;
+    in property<string> name;
+    in property<string> detail;
+    in property<image> logo;
+    in property<int> count:2;
+    in-out property<int> chosen:-1;
+    in-out property<bool> confirm:false;
+    in-out property<bool> ready:false;
+    in property<string> error-text;
+    in property<bool> app-minimized;
+    callback select(int);
+    callback dismiss();
+    width:278px;height:root.count==4 ? 253px : root.count==3 ? 211px : 157px;
+    private property<float> appear:root.ready ? 1 : 0;
+    animate appear { duration:135ms;easing:ease-out; }
+    forward-focus:keys;
+    keys:=FocusScope{
+        key-pressed(e)=>{
+            if(e.text==Key.Escape){if(root.confirm){root.confirm=false;root.chosen=-1;}else{root.dismiss();}return accept;}
+            if(!root.confirm && root.error-text==""){
+                if(e.text==Key.DownArrow){root.chosen=mod(root.chosen+1,root.count);return accept;}
+                if(e.text==Key.UpArrow){root.chosen=root.chosen<=0 ? root.count - 1 : root.chosen - 1;return accept;}
+                if(e.text==Key.Return && root.chosen>=0){root.select(root.chosen);return accept;}
+            }
+            return reject;
+        }
+    }
+    Rectangle{width:100%;height:100%;border-radius:16px;border-width:1px;border-color:#ffffff30;
+        background:@linear-gradient(157deg,#23232b 0%,#18181e 55%,#15151a 100%);
+        Rectangle{
+            width:100%;height:100%;y:(1 - root.appear)*6px;opacity:0.35+root.appear*0.65;
+            Rectangle{x:15px;y:14px;width:36px;height:36px;border-radius:10px;background:#0e0e13;border-width:1px;border-color:#ffffff15;
+                Image{source:root.logo;width:25px;height:25px;image-fit:contain;}
+            }
+            Head{x:62px;y:13px;width:171px;height:18px;text:root.name;font-size:12px;}
+            Rectangle{x:63px;y:40px;width:5px;height:5px;border-radius:3px;background:root.app-minimized ? #9495a3 : #8be3bb;}
+            Note{x:74px;y:33px;width:164px;height:18px;text:root.detail;font-size:9px;}
+            Rectangle{x:235px;y:17px;width:28px;height:28px;border-radius:8px;
+                background:cross.has-hover ? #ffffff18 : transparent;animate background{duration:90ms;}
+                Image{width:16px;height:16px;source:@image-url("icons/close.svg");colorize:#bfbfcb;}
+                cross:=TouchArea{mouse-cursor:pointer;clicked=>{root.dismiss();}}
+            }
+            Rectangle{x:15px;y:62px;height:1px;width:248px;background:#ffffff18;}
+            if !root.confirm && root.error-text=="": Rectangle{
+                if root.count>2:Rectangle{x:15px;y:157px;height:1px;width:248px;background:#ffffff16;}
+                for title[i] in ["Диспетчер задач","Настройки EverWM","Закрыть окно","Завершить процесс…"]:MenuAction{
+                    visible:i<root.count;
+                    x:8px;y:69px + i*42px + (i>=2 ? 11px : 0px);width:262px;
+                    glyph:[@image-url("icons/activity.svg"),@image-url("icons/settings.svg"),@image-url("icons/window-close.svg"),@image-url("icons/stop.svg")][i];
+                    label:title;link:i<2;warn:i==3;chosen:root.chosen==i;
+                    highlight=>{root.chosen=i;}trigger=>{root.select(i);}
+                }
+            }
+            if root.confirm || root.error-text!="":Rectangle{
+                Head{x:17px;y:76px;height:24px;text:root.error-text!="" ? "Действие недоступно" : "Завершить процесс?";font-size:12px;}
+                Text{x:17px;y:106px;width:244px;height:78px;wrap:word-wrap;color:#c7c7d1;font-size:11px;
+                    text:root.error-text!="" ? root.error-text : "Закроются все окна этого процесса. Несохранённые данные будут потеряны.";}
+                B{x:13px;y:parent.height - 53px;width:112px;height:39px;label:root.error-text!="" ? "Закрыть" : "Отмена";click=>{if(root.error-text!=""){root.dismiss();}else{root.confirm=false;root.chosen=-1;}}}
+                if root.error-text=="":Rectangle{x:132px;y:parent.height - 53px;width:133px;height:39px;border-radius:9px;
+                    background:accept-hit.pressed ? #b3364c : accept-hit.has-hover ? #ec5972 : #d94760;
+                    T{text:"Завершить";font-weight:600;horizontal-alignment:center;}
+                    accept-hit:=TouchArea{mouse-cursor:pointer;clicked=>{root.select(4);}}
+                }
+            }
+        }
+    }
+}

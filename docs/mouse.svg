@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="202" viewBox="0 0 1080 202" role="img" aria-label="Нажатие колеса и движение мыши переносят холст. Вращение колеса меняет масштаб. Поверх программы удерживайте Alt.">
+  <defs>
+    <g id="mouse">
+      <rect width="66" height="104" rx="33" fill="#252830" stroke="#9198a9" stroke-width="2"/>
+      <path d="M33 0V45 M0 45H66" stroke="#9198a9" stroke-width="2"/>
+      <rect x="25" y="12" width="16" height="27" rx="8" fill="#8ef1c4"/>
+    </g>
+  </defs>
+  <rect width="1080" height="202" rx="22" fill="#101115"/>
+  <path d="M540 29V173" stroke="#343841"/>
+  <use href="#mouse" x="64" y="55"/>
+  <use href="#mouse" x="602" y="55"/>
+  <g stroke="#8ef1c4" stroke-linecap="round" stroke-linejoin="round" stroke-width="3" fill="none">
+    <path d="M97 21V49 M89 41L97 49L105 41 M22 108H50 M31 99L22 108L31 117 M144 108H172 M163 99L172 108L163 117"/>
+    <path d="M635 26V47 M627 34L635 26L643 34 M635 101V122 M627 114L635 122L643 114"/>
+  </g>
+  <g font-family="Segoe UI,Arial,sans-serif" fill="#fff" font-weight="600" font-size="25">
+    <text x="197" y="74">Перемещение</text><text x="716" y="74">Масштаб</text>
+    <g font-weight="400" font-size="18" fill="#c4c8d2">
+      <text x="197" y="111">Зажми колесо и тяни мышь.</text><text x="716" y="111">Прокрути колесо над окном.</text>
+      <text x="197" y="144" fill="#8ef1c4">В приложении держи Alt.</text><text x="716" y="144" fill="#8ef1c4">В приложении держи Alt.</text>
+    </g>
+  </g>
+</svg>

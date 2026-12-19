@@ -1,0 +1,5 @@
+/target/
+/dist/
+/EverWM.exe
+*.pdb
+*.log

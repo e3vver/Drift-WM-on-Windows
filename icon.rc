@@ -1,0 +1,27 @@
+1 ICON "EverWM.ico"
+1 24 "EverWM.manifest"
+2 RCDATA "src/fonts/OFL.txt"
+1 VERSIONINFO
+FILEVERSION 0,2,4,0
+PRODUCTVERSION 0,2,4,0
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "e3vver"
+      VALUE "FileDescription", "EverWM spatial desktop for Windows"
+      VALUE "FileVersion", "0.2.4.0"
+      VALUE "OriginalFilename", "EverWM.exe"
+      VALUE "ProductName", "EverWM"
+      VALUE "ProductVersion", "0.2.4"
+      VALUE "LegalCopyright", "Copyright (c) 2026 e3vver"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
