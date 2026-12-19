@@ -32,6 +32,7 @@ pub const COMMAND: u32 = WM_APP + 7;
 static TARGET: AtomicU32 = AtomicU32::new(0);
 static FLAGS: AtomicU32 = AtomicU32::new(0);
 pub const BAR_SHOWN: u32 = WM_APP + 8;
+pub const TASK_SWITCH: u32 = WM_APP + 9;
 thread_local! {
     static GESTURE:Cell<Option<Gesture>>=const {Cell::new(None)};
 }
@@ -353,6 +354,10 @@ unsafe extern "system" fn event(
     _: u32,
     _: u32,
 ) {
+    if matches!(ev, EVENT_SYSTEM_SWITCHSTART | EVENT_SYSTEM_SWITCHEND) {
+        post(TASK_SWITCH, 0, 0);
+        return;
+    }
     if h.is_null() || obj != OBJID_WINDOW || child != 0 {
         return;
     }
@@ -421,6 +426,7 @@ impl Input {
         let mut events = Vec::new();
         for (first, last) in [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_SWITCHSTART, EVENT_SYSTEM_SWITCHEND),
             (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
             (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),

@@ -275,6 +275,13 @@ impl Desktop {
     pub fn scan(&mut self) {
         self.scan_active(true);
     }
+    pub fn tracks(&self, h: HWND) -> bool {
+        let key = Key::read(h);
+        self.items
+            .iter()
+            .chain(&self.sleeping)
+            .any(|e| e.key == key)
+    }
     pub fn scan_active(&mut self, active: bool) {
         self.discover(active && self.ready);
         self.ready = active;
@@ -376,6 +383,7 @@ impl Desktop {
     // scan sees physical source HWNDs, which may be parked under the canvas.
     pub fn sync_preview(&mut self, view: View, original: &mut Vec<Entry>) -> bool {
         let previous = self.items.clone();
+        let sleeping: Vec<_> = self.sleeping.iter().map(|it| it.key).collect();
         self.scan();
         let changed = !previous
             .iter()
@@ -388,7 +396,7 @@ impl Desktop {
                 *it = previous[i].clone();
             } else {
                 saved.push(it.clone());
-                if !it.pinned {
+                if !it.pinned && !sleeping.contains(&it.key) {
                     let physical = Point::new(it.last.0, it.last.1) - self.display.pos;
                     let half = it.area.size.scale(0.5);
                     it.area.pos = view.world(physical + half) - half;
@@ -590,7 +598,7 @@ impl Desktop {
             self.view = View { origin, zoom: 1. };
             self.commit()?;
         }
-        if activate {
+        if activate && unsafe { GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) } != key.hwnd() {
             unsafe {
                 SetForegroundWindow(key.hwnd());
             }

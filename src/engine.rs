@@ -16,7 +16,9 @@ use windows_sys::Win32::{
     Graphics::Dwm::DwmFlush,
     System::Threading::GetCurrentThreadId,
     UI::{
-        Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
+        Input::KeyboardAndMouse::{
+            GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON, VK_MENU,
+        },
         WindowsAndMessaging::*,
     },
 };
@@ -214,6 +216,7 @@ struct Engine {
     prefs: Preferences,
     preview: Option<Preview>,
     handoff: Option<Instant>,
+    switching: Option<(Instant, bool)>,
     bar_since: Option<Instant>,
     restoring: Option<(session::Key, Instant)>,
     drag: Option<Drag>,
@@ -238,6 +241,7 @@ impl Engine {
             out,
             preview: None,
             handoff: None,
+            switching: None,
             bar_since: None,
             restoring: None,
             drag: None,
@@ -446,6 +450,7 @@ impl Engine {
         }
     }
     fn reset(&mut self) -> Result<()> {
+        self.switching = None;
         self.restoring = None;
         self.finish_handoff();
         self.close(false, None)?;
@@ -867,6 +872,88 @@ impl Engine {
         }
         Ok(())
     }
+    fn expect_switch(&mut self) {
+        if self.active {
+            self.switching = Some((Instant::now(), false));
+            unsafe {
+                SetTimer(self.canvas.surface.h, 37, 24, None);
+            }
+        }
+    }
+    fn finish_switch(&mut self) -> Result<()> {
+        let Some((since, restore_sent)) = self.switching else {
+            return Ok(());
+        };
+        if !self.active || self.drag.is_some() || since.elapsed().as_millis() > 1200 {
+            self.switching = None;
+            return Ok(());
+        }
+        let h = unsafe { GetForegroundWindow() };
+        if h.is_null()
+            || unsafe { GetAsyncKeyState(VK_MENU as i32) < 0 }
+            || matches!(
+                crate::desktop::class(h).as_str(),
+                "ForegroundStaging"
+                    | "XamlExplorerHostIslandWindow"
+                    | "MultitaskingViewFrame"
+                    | "TaskSwitcherWnd"
+            )
+        {
+            // Releasing Alt and restoring a minimized window are asynchronous.
+            // Only Windows chooses the target. Never register Alt+Tab ourselves.
+            unsafe {
+                SetTimer(self.canvas.surface.h, 37, 32, None);
+            }
+            return Ok(());
+        }
+        let owner = unsafe { GetAncestor(h, GA_ROOTOWNER) };
+        // The shell may foreground a minimized target before restoring it.
+        // Its -32000 sentinel is not a position on the canvas.
+        if unsafe { IsIconic(h) != 0 } {
+            if !restore_sent && self.desk.tracks(h) && unsafe { GetForegroundWindow() } == h {
+                unsafe {
+                    ShowWindowAsync(h, SW_RESTORE);
+                }
+                self.switching = Some((since, true));
+            }
+            unsafe {
+                SetTimer(self.canvas.surface.h, 37, 30, None);
+            }
+            return Ok(());
+        }
+        self.finish_handoff();
+        self.scan()?;
+        let Some(item) = self
+            .desk
+            .items
+            .iter()
+            .find(|it| it.key.hwnd() == h || it.key.hwnd() == owner)
+        else {
+            if since.elapsed().as_millis() < 360 {
+                unsafe {
+                    SetTimer(self.canvas.surface.h, 37, 40, None);
+                }
+            } else {
+                self.switching = None;
+            }
+            return Ok(());
+        };
+        self.switching = None;
+        if item.pinned || unsafe { GetForegroundWindow() } != h {
+            return Ok(());
+        }
+        let key = item.key;
+        self.restoring = None;
+        if self.preview.is_some() {
+            self.close(true, Some(key.id))?;
+        } else {
+            self.desk.center(key.id, false)?;
+            self.refresh = true;
+            self.schedule_scan();
+        }
+        crate::desktop::request_paint(key);
+        Ok(())
+    }
     fn handle(&mut self, m: &MSG, rx: &mpsc::Receiver<Command>, show: &impl Fn()) -> Result<bool> {
         if m.message == WM_QUIT {
             return Ok(false);
@@ -914,16 +1001,37 @@ impl Engine {
                     input::scanned();
                 }
             }
+            input::TASK_SWITCH => self.expect_switch(),
+            WM_TIMER if on_canvas && wp == 37 => {
+                unsafe {
+                    KillTimer(self.canvas.surface.h, 37);
+                }
+                self.finish_switch()?;
+            }
             input::FOCUS => {
-                if matches!(
-                    crate::desktop::class(wp as _).as_str(),
-                    "Progman" | "WorkerW" | "SHELLDLL_DefView"
-                ) {
+                // Windows 11 may skip SWITCHSTART/END. Quick Alt+Tab reports
+                // ForegroundStaging without ever displaying the switcher.
+                let class = crate::desktop::class(wp as _);
+                if (class == "ForegroundStaging"
+                    && unsafe { GetAsyncKeyState(VK_LBUTTON as i32) >= 0 })
+                    || matches!(class.as_str(), "MultitaskingViewFrame" | "TaskSwitcherWnd")
+                    || (class == "XamlExplorerHostIslandWindow"
+                        && (unsafe { GetAsyncKeyState(VK_MENU as i32) < 0 }
+                            || matches!(
+                                crate::desktop::title(wp as _).as_str(),
+                                "Переключение задач" | "Task Switching" | "Task Switcher"
+                            )))
+                {
+                    self.expect_switch();
+                    return Ok(true);
+                }
+                if matches!(class.as_str(), "Progman" | "WorkerW" | "SHELLDLL_DefView") {
                     self.canvas.surface.keep_visible();
                     self.dock.surface.keep_visible();
                     self.dock.tray.keep_visible();
                 }
                 if self.active
+                    && self.switching.is_none()
                     && self.preview.is_none()
                     && self.drag.is_none()
                     && self.desk.items.iter().any(|it| {
