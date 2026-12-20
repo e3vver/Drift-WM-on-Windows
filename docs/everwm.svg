@@ -24,7 +24,7 @@
       <g transform="translate(8 174)" font-size="14" font-weight="600" letter-spacing="2">
         <circle r="4" fill="#80ebbc" cy="-5"/><text x="16" fill="#b4c2d7">WINDOWS x64</text>
         <text x="171" fill="#758399">/</text><text x="193" fill="#b4c2d7">RUST</text>
-        <text x="260" fill="#758399">/</text><text x="282" fill="#b4c2d7">0.2.5</text>
+        <text x="260" fill="#758399">/</text><text x="282" fill="#b4c2d7">0.2.6</text>
       </g>
     </g>
     <g transform="rotate(-9 910 150)">

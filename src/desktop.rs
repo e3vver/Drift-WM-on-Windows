@@ -52,22 +52,45 @@ pub fn class(h: HWND) -> String {
     let n = unsafe { GetClassNameW(h, name.as_mut_ptr(), name.len() as i32) };
     String::from_utf16_lossy(&name[..n as usize])
 }
+fn app_window(style: u32, ex: u32) -> bool {
+    // Independent tasks may draw their own chrome. Only a topmost popup
+    // needs extra app hints to distinguish it from notifications.
+    const CONTROLS: u32 = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+    ex & WS_EX_TOPMOST == 0
+        || style & WS_POPUP == 0
+        || style & CONTROLS != 0
+        || ex & WS_EX_APPWINDOW != 0
+}
+
+#[test]
+fn frameless_app_styles() {
+    // Liner uses an overlapped Chromium window with custom controls.
+    assert!(app_window(0x14030000, 0x00200000));
+    assert!(app_window(WS_VISIBLE, 0));
+    assert!(app_window(WS_VISIBLE | WS_POPUP | WS_MINIMIZEBOX, 0));
+    assert!(app_window(WS_VISIBLE | WS_POPUP, WS_EX_APPWINDOW));
+    assert!(app_window(WS_VISIBLE | WS_POPUP, 0));
+    assert!(app_window(WS_VISIBLE | WS_OVERLAPPEDWINDOW, WS_EX_TOPMOST));
+    assert!(!app_window(WS_VISIBLE | WS_POPUP, WS_EX_TOPMOST));
+}
+
 fn eligible(h: HWND, previous: Option<Fullscreen>) -> Option<Option<Fullscreen>> {
     unsafe {
-        if IsWindowVisible(h) == 0 || !GetWindow(h, GW_OWNER).is_null() {
+        if IsWindowVisible(h) == 0 {
             return None;
         }
         let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
         let style = GetWindowLongW(h, GWL_STYLE) as u32;
-        if ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != 0 || style & WS_CHILD != 0 {
+        const CLICK_THROUGH: u32 = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+        if ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != 0
+            || style & WS_CHILD != 0
+            || ex & CLICK_THROUGH == CLICK_THROUGH
+            || (ex & WS_EX_APPWINDOW == 0 && !GetWindow(h, GW_OWNER).is_null())
+        {
             return None;
         }
         let full = fullscreen::read(h, previous);
-        if full.is_none()
-            && (IsIconic(h) != 0
-                || ex & WS_EX_TOPMOST != 0
-                || (style & (WS_CAPTION | WS_THICKFRAME) == 0 && ex & WS_EX_APPWINDOW == 0))
-        {
+        if full.is_none() && (IsIconic(h) != 0 || !app_window(style, ex)) {
             return None;
         }
         let mut cloak = 0u32;
@@ -79,6 +102,10 @@ fn eligible(h: HWND, previous: Option<Fullscreen>) -> Option<Option<Fullscreen>>
             && !matches!(
                 class(h).as_str(),
                 "Ghost"
+                    | "#32768"
+                    | "tooltips_class32"
+                    | "SysShadow"
+                    | "ComboLBox"
                     | "Progman"
                     | "WorkerW"
                     | "Shell_TrayWnd"
@@ -335,11 +362,16 @@ impl Desktop {
             }
             // GetWindowText on another thread in this process sends WM_GETTEXT
             // synchronously. Never wait for the Slint thread during shutdown.
-            let text = if key.pid == std::process::id() {
+            let mut text = if key.pid == std::process::id() {
                 "EverWM".into()
             } else {
                 title(h)
             };
+            if text.is_empty()
+                && unsafe { GetWindowLongW(h, GWL_EXSTYLE) as u32 } & WS_EX_APPWINDOW != 0
+            {
+                text = class(h);
+            }
             if text.is_empty() {
                 continue;
             }

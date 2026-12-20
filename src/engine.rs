@@ -1526,7 +1526,7 @@ pub(crate) fn exercise_game(desk: Desktop) -> Result<Desktop> {
 
 #[cfg(test)]
 #[test]
-#[ignore = "Optional browser fixture in temporary test profile"]
+#[ignore = "Temporary browser fixture or explicitly selected test window"]
 fn browser_motion() -> Result<()> {
     use crate::desktop::{bounds, class};
     use std::time::Duration;
@@ -1534,8 +1534,18 @@ fn browser_motion() -> Result<()> {
     let mut desk = Desktop::new();
     desk.scan_active(false);
     desk.session.isolated = true;
-    desk.items
-        .retain(|i| i.key.pid == pid && i.title.contains("EverWM-Test-Canvas"));
+    let selected = std::env::var("EVERWM_TEST_WINDOW_HANDLE")
+        .ok()
+        .map(|s| s.parse::<usize>())
+        .transpose()?;
+    desk.items.retain(|i| {
+        i.key.pid == pid
+            && i.full.is_none()
+            && selected.map_or_else(
+                || i.title.contains("EverWM-Test-Canvas"),
+                |id| i.key.id == id,
+            )
+    });
     ensure!(desk.items.len() == 1, "Need one temporary browser fixture");
     let mut e = Engine::with_desktop(
         Preferences::default(),
@@ -1546,6 +1556,23 @@ fn browser_motion() -> Result<()> {
     let key = e.desk.items[0].key;
     let h = key.hwnd();
     let original = bounds(h).unwrap();
+    struct Restore(session::Key, Point);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let Self(key, pos) = *self;
+            if key.alive()
+                && bounds(key.hwnd()).is_some_and(|a| a.pos != pos)
+                && unsafe { IsIconic(key.hwnd()) == 0 }
+                && !crate::fullscreen::presenting(key.hwnd())
+            {
+                let (x, y) = pos.pixels();
+                unsafe {
+                    SetWindowPos(key.hwnd(), null_mut(), x, y, 0, 0, session::MOVE_FLAGS);
+                }
+            }
+        }
+    }
+    let _restore = Restore(key, original.pos);
     println!("Browser {:?} initial {:?}", class(h), original);
     let mut frames = Vec::new();
     let mut ack = Vec::new();

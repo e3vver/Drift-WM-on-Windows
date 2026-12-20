@@ -1,7 +1,7 @@
 param([string]$Compiler = "makensis.exe")
 $ErrorActionPreference="Stop"
 Set-Location (Split-Path -Parent $PSScriptRoot)
-$version="0.2.5"
+$version="0.2.6"
 $base="EverWM-$version"
 $null=New-Item -ItemType Directory -Force -Path dist,target
 . "$PSScriptRoot\paths.ps1"

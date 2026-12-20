@@ -1,11 +1,11 @@
 ![EverWM — бесконечный рабочий стол для Windows](docs/everwm.svg)
 
 <p align="center">
-  <a href="https://github.com/e3vver/Drift-WM-on-Windows/releases/download/v0.2.5/EverWM-0.2.5-Setup-x64.exe"><b>Скачать установщик .exe</b></a>
+  <a href="https://github.com/e3vver/Drift-WM-on-Windows/releases/download/v0.2.6/EverWM-0.2.6-Setup-x64.exe"><b>Скачать установщик .exe</b></a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/e3vver/Drift-WM-on-Windows/releases/download/v0.2.5/EverWM-0.2.5-Portable-x64.zip"><b>Скачать Portable .zip</b></a>
+  <a href="https://github.com/e3vver/Drift-WM-on-Windows/releases/download/v0.2.6/EverWM-0.2.6-Portable-x64.zip"><b>Скачать Portable .zip</b></a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/e3vver/Drift-WM-on-Windows/releases/download/v0.2.5/SHA256SUMS.txt">SHA-256</a>
+  <a href="https://github.com/e3vver/Drift-WM-on-Windows/releases/download/v0.2.6/SHA256SUMS.txt">SHA-256</a>
   &nbsp; · &nbsp; <a href="LICENSE">MIT</a>
 </p>
 
@@ -13,7 +13,7 @@
 
 Разложи редактор, браузер и Discord на одном большом рабочем столе. Отдали обзор, чтобы увидеть всё сразу. Нажми на нужное окно, чтобы вернуться в него при масштабе 100%. EverWM написан на Rust и использует Win32, DirectComposition и Slint.
 
-> В **0.2.5** полноэкранную игру можно перемещать в обзоре после Alt + Tab. При приближении до 100% игра снова занимает весь экран.
+> В **0.2.6** EverWM распознаёт Liner и другие приложения с собственной рамкой. Их можно перемещать вместе с холстом и отдельно в обзоре.
 
 ## Первые 30 секунд
 
@@ -37,13 +37,13 @@
 
 | Версия | Как запустить |
 | --- | --- |
-| [Установщик для Windows x64](https://github.com/e3vver/Drift-WM-on-Windows/releases/download/v0.2.5/EverWM-0.2.5-Setup-x64.exe) | Закрой прежнюю версию через трей. Запусти EXE. Установщик добавит ярлык в «Пуск» и запись в «Установленные приложения». |
-| [Portable для Windows x64](https://github.com/e3vver/Drift-WM-on-Windows/releases/download/v0.2.5/EverWM-0.2.5-Portable-x64.zip) | Распакуй архив в постоянную папку и запусти EverWM.exe. Настройки обеих версий хранятся в профиле Windows. |
+| [Установщик для Windows x64](https://github.com/e3vver/Drift-WM-on-Windows/releases/download/v0.2.6/EverWM-0.2.6-Setup-x64.exe) | Закрой прежнюю версию через трей. Запусти EXE. Установщик добавит ярлык в «Пуск» и запись в «Установленные приложения». |
+| [Portable для Windows x64](https://github.com/e3vver/Drift-WM-on-Windows/releases/download/v0.2.6/EverWM-0.2.6-Portable-x64.zip) | Распакуй архив в постоянную папку и запусти EverWM.exe. Настройки обеих версий хранятся в профиле Windows. |
 
-Сборки распространяются без цифровой подписи. Скачай файл и [SHA256SUMS.txt](https://github.com/e3vver/Drift-WM-on-Windows/releases/download/v0.2.5/SHA256SUMS.txt) из одного релиза. В PowerShell открой папку загрузки и сравни значение Hash со строкой для своего файла.
+Сборки распространяются без цифровой подписи. Скачай файл и [SHA256SUMS.txt](https://github.com/e3vver/Drift-WM-on-Windows/releases/download/v0.2.6/SHA256SUMS.txt) из одного релиза. В PowerShell открой папку загрузки и сравни значение Hash со строкой для своего файла.
 
 ```powershell
-Get-FileHash .\EverWM-0.2.5-* -Algorithm SHA256 | Format-List Path, Hash
+Get-FileHash .\EverWM-0.2.6-* -Algorithm SHA256 | Format-List Path, Hash
 Get-Content .\SHA256SUMS.txt
 ```
 
@@ -146,7 +146,9 @@ EverWM сохраняет параметры в `%LOCALAPPDATA%\EverWM\settings.
 
 ## Границы поддержки
 
-Проверено на Windows 11 x64, сборка 26200, с одним монитором 1920 × 1080. Встроенные виртуальные рабочие столы Windows остаются отдельными. Системные и дочерние окна исключаются из обзора. Свёрнутые окна и окна поверх остальных попадают на холст только при распознавании полноэкранного режима. Приложения с повышенными правами могут отклонять перемещение. Защищённое видеосодержимое может быть недоступно в обзоре. Постоянное редактирование содержимого приложений доступно при 100%.
+Проверено на Windows 11 x64, сборка 26200, с одним монитором 1920 × 1080. Встроенные виртуальные рабочие столы Windows остаются отдельными. EverWM перемещает и главные окна с режимом «Поверх остальных». Системные меню, подсказки, служебные и дочерние окна остаются на месте. Свёрнутые окна попадают на холст только при распознавании полноэкранного режима.
+
+Для Liner достаточно обычных прав. Если Windows запрещает двигать окно программы, запущенной от администратора, закрой EverWM через трей и выбери «Запуск от имени администратора» для EverWM.exe. Windows запросит подтверждение. Защищённые окна могут оставаться недоступными. Взаимодействовать с содержимым приложений можно при масштабе 100%.
 
 Режим HQ использует необязательную недокументированную функцию DWM для получения слоя окна. Поддержка может измениться после обновления Windows. Процессам Explorer и DWM не требуется загружать модули EverWM.
 
