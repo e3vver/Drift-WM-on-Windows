@@ -1,6 +1,6 @@
 [package]
 name = "EverWM"
-version = "0.2.4"
+version = "0.2.5"
 license = "MIT"
 repository = "https://github.com/e3vver/Drift-WM-on-Windows"
 edition = "2024"

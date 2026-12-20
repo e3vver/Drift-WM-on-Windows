@@ -73,6 +73,7 @@ fn screenshots() -> Result<()> {
                 last: (x, y),
                 pinned: false,
                 resized: false,
+                full: None,
             })
             .collect(),
         display: Area {
@@ -371,6 +372,7 @@ fn native_motion() -> Result<()> {
                 },
                 pinned: false,
                 resized: false,
+                full: None,
             }
         })
         .collect();
@@ -561,6 +563,155 @@ fn native_motion() -> Result<()> {
 }
 
 #[test]
+#[ignore = "Interactive desktop, toggles only a temporary game-style fixture"]
+fn fullscreen_roundtrip() -> Result<()> {
+    let f = Fixtures::create(1);
+    let key = f.keys[0];
+    let h = key.hwnd();
+    let (width, height) = desktop::primary().pixels();
+    let wait = |condition: &dyn Fn() -> bool| -> Result<()> {
+        let start = Instant::now();
+        while !condition() {
+            ensure!(
+                start.elapsed() < Duration::from_secs(2),
+                "Timed out at {:?}",
+                desktop::bounds(h)
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    };
+    unsafe {
+        SetPropW(h, w!("EverWM.Settings"), h);
+        SetWindowLongW(h, GWL_EXSTYLE, WS_EX_APPWINDOW as i32);
+    }
+    let mut desk = Desktop::new();
+    let scan = |desk: &mut Desktop| -> Result<()> {
+        desk.session.isolated = false;
+        desk.scan_active(false);
+        desk.session.isolated = true;
+        desk.items.retain(|e| e.key == key);
+        ensure!(desk.items.len() == 1, "Game disappeared from the canvas");
+        Ok(())
+    };
+    scan(&mut desk)?;
+    let framed = unsafe { GetWindowLongW(h, GWL_STYLE) };
+    let set_mode = |flags: i32, w: i32, ht: i32| -> Result<()> {
+        unsafe {
+            SetWindowLongW(h, GWL_STYLE, flags);
+            SetWindowPos(
+                h,
+                null_mut(),
+                0,
+                0,
+                w,
+                ht,
+                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
+            );
+        }
+        wait(&|| desktop::bounds(h).is_some_and(|r| r.size.pixels() == (w, ht)))
+    };
+    set_mode((WS_POPUP | WS_VISIBLE) as i32, width, height + 2)?;
+    scan(&mut desk)?;
+    let native = desktop::bounds(h);
+    let saved = Point::new(9700, -3880);
+    desk.items[0].area.pos = saved;
+    desk.commit()?;
+    thread::sleep(Duration::from_millis(65));
+    ensure!(
+        desktop::bounds(h) == native,
+        "Moving the tile moved the fullscreen HWND"
+    );
+    unsafe {
+        ShowWindowAsync(h, SW_SHOWMINNOACTIVE);
+    }
+    wait(&|| unsafe { IsIconic(h) != 0 })?;
+    scan(&mut desk)?;
+    ensure!(desk.items[0].area.pos == saved && desk.items[0].area.size == desktop::primary());
+    desk = crate::engine::exercise_game(desk)?;
+    let moved = desk.items[0].area.pos;
+    ensure!(moved != saved);
+    wait(&|| unsafe { IsIconic(h) == 0 })?;
+    scan(&mut desk)?;
+    ensure!(desk.items[0].area.pos == moved && desktop::bounds(h) == native);
+    set_mode(framed, 660, 430)?;
+    scan(&mut desk)?;
+    desk.items[0].area.pos = Point::new(123, 95) - desk.display.pos;
+    desk.items[0].area.size = Point::new(820, 540);
+    desk.items[0].resized = true;
+    desk.commit()?;
+    wait(&|| {
+        desktop::bounds(h)
+            .is_some_and(|b| b.pos.pixels() == (123, 95) && b.size.pixels() == (820, 540))
+    })?;
+    ensure!(unsafe { GetWindowLongW(h, GWL_STYLE) } as u32 & WS_THICKFRAME != 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "Optional dedicated Godot test instance, never attach to a user's play session"]
+fn game_motion() -> Result<()> {
+    let pid = std::env::var("EVERWM_TEST_GAME_PID")?.parse::<u32>()?;
+    let full = std::env::var("EVERWM_TEST_GAME_MODE")? == "fullscreen";
+    let mut desk = Desktop::new();
+    desk.scan_active(false);
+    desk.items
+        .retain(|it| it.key.pid == pid && desktop::class(it.key.hwnd()) == "Engine");
+    desk.session.isolated = true;
+    ensure!(desk.items.len() == 1, "Need one temporary game instance");
+    let key = desk.items[0].key;
+    let h = key.hwnd();
+    let start = desktop::bounds(h);
+    ensure!(
+        desk.items[0].full.is_some() == full,
+        "Wrong initial mode: {start:?}"
+    );
+    desk = crate::engine::exercise_game(desk)?;
+    if full {
+        ensure!(desktop::bounds(h) == start);
+        desk.park_game(key);
+        let since = Instant::now();
+        while unsafe { IsIconic(h) == 0 } {
+            ensure!(since.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(210));
+        let pos = desk.items[0].area.pos;
+        desk.session.isolated = false;
+        desk.scan_active(false);
+        desk.items.retain(|it| it.key == key);
+        desk.session.isolated = true;
+        ensure!(desk.items.len() == 1 && desk.items[0].area.pos == pos);
+        desk = crate::engine::exercise_game(desk)?;
+        ensure!(desktop::bounds(h) == start);
+    } else {
+        let size = desk.items[0].area.size;
+        desk.items[0].area.size = size + Point::new(30, 24);
+        desk.items[0].resized = true;
+        desk.commit()?;
+        verify(&desk.items)?;
+        let since = Instant::now();
+        while desktop::bounds(h).is_none_or(|r| r.size != size + Point::new(30, 24)) {
+            ensure!(
+                since.elapsed() < Duration::from_secs(2),
+                "Windowed resize failed"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        desk.items[0].area.size = size;
+        desk.items[0].resized = true;
+        desk.commit()?;
+    }
+    desk.session.reset()?;
+    let mut response = 0;
+    ensure!(
+        unsafe { SendMessageTimeoutW(h, WM_NULL, 0, 0, SMTO_BLOCK, 1500, &mut response) } != 0,
+        "Game did not process a window message"
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "Interactive desktop with Task Manager open, only moves own fixture"]
 fn panel_and_taskmgr() -> Result<()> {
     let task = unsafe { FindWindowW(w!("TaskManagerWindow"), null()) };
@@ -681,6 +832,7 @@ fn oversized_live_window() -> Result<()> {
         },
         last: raw.pos.pixels(),
         resized: false,
+        full: None,
         pinned: false,
     }];
     let mut canvas = Canvas::new()?;
@@ -781,20 +933,26 @@ fn travel_refresh() -> Result<()> {
             last,
             pinned: false,
             resized: false,
+            full: None,
             title: "Travel".into(),
         });
     }
     verify(&desk.items)?;
     let original = desk.items.clone();
     canvas.prepare(display, &desk.items, 1)?;
-    for (index, color) in [
-        (0, TEST_COLOR),
-        (1, 0x38694f),
-        (0, 0x38694f),
-        (1, TEST_COLOR),
+    for (index, color, lose_source) in [
+        (0, TEST_COLOR, false),
+        (1, 0x38694f, false),
+        (0, 0x38694f, false),
+        (1, TEST_COLOR, false),
+        (0, TEST_COLOR, true),
     ] {
         let key = desk.items[index].key;
         let view = View::centered(desk.items[index].area.center(), display.size, 0.6);
+        if lose_source {
+            canvas.use_standard_for_test(&desk.items);
+            canvas.lose_thumbnail_for_test(index);
+        }
         canvas.render(display, view, &desk.items, 1);
         desk.expose_crop(view)?;
         verify(&desk.items)?;
@@ -827,6 +985,6 @@ fn travel_refresh() -> Result<()> {
     }
     desk.undo_crop(&original);
     verify(&original)?;
-    println!("Four visits between windows 9000 px apart, fresh pixels and restored positions");
+    println!("Fresh pixels after four visits 9000 px apart and a lost DWM thumbnail");
     Ok(())
 }

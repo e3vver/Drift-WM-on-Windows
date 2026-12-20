@@ -387,6 +387,15 @@ pub struct Input {
     pub shortcuts: Vec<(i32, u32)>,
 }
 impl Input {
+    #[cfg(test)]
+    pub fn detached() -> Self {
+        Self {
+            id: 0,
+            thread: None,
+            events: Vec::new(),
+            shortcuts: Vec::new(),
+        }
+    }
     pub fn start() -> Result<Self> {
         let (tx, rx) = mpsc::channel();
         TARGET.store(unsafe { GetCurrentThreadId() }, Release);
@@ -508,7 +517,9 @@ impl Drop for Input {
             for hook in self.events.drain(..) {
                 UnhookWinEvent(hook);
             }
-            PostThreadMessageW(self.id, WM_QUIT, 0, 0);
+            if self.id != 0 {
+                PostThreadMessageW(self.id, WM_QUIT, 0, 0);
+            }
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();

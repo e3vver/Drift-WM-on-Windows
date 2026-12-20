@@ -47,6 +47,22 @@ impl Drop for Source {
     }
 }
 impl Source {
+    fn native_size(&self, item: &Entry) -> Point {
+        // Minimized windows report an icon rectangle at -32000. Games can
+        // also have overscan, so fit the actual source to their monitor.
+        if item.full.is_some() {
+            return self.size;
+        }
+        crate::desktop::bounds(item.key.hwnd())
+            .filter(|r| {
+                r.size.x > 0.
+                    && r.size.y > 0.
+                    && unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(item.key.hwnd())
+                    } == 0
+            })
+            .map_or(item.area.size, |a| a.size)
+    }
     fn create(
         factory: VisualFactory,
         device: &IDCompositionDesktopDevice,
@@ -166,7 +182,13 @@ impl Scene {
                 scene.wall = Some(background);
             }
             for (index, item) in items.iter().enumerate().rev().filter(|(_, i)| !i.pinned) {
-                let source = Source::create(create, &scene.device, h, item.key.hwnd())?;
+                let source = match Source::create(create, &scene.device, h, item.key.hwnd()) {
+                    Ok(source) => source,
+                    // A closing window must not degrade all the remaining layers.
+                    Err(_) if !item.key.alive() => continue,
+                    Err(err) => return Err(err),
+                };
+                let initial = source.native_size(item);
                 let container = scene.device.CreateVisual()?;
                 let effect = effects.CreateAffineTransform2DEffect()?;
                 effect.SetInterpolationMode(
@@ -182,8 +204,7 @@ impl Scene {
                     container,
                     effect,
                     index,
-                    initial: crate::desktop::bounds(item.key.hwnd())
-                        .map_or(item.area.size, |a| a.size),
+                    initial,
                     direct: false,
                     visible: false,
                     arrived: false,
@@ -290,6 +311,7 @@ impl Scene {
                     continue;
                 }
             }
+            layer.initial = fresh.native_size(item);
             layer.source = fresh;
             layer.arrived = false;
             layer.scale = (-1., -1.);

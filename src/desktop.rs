@@ -1,4 +1,5 @@
 use crate::{
+    fullscreen::{self, Fullscreen},
     session::{Key, MOVE_FLAGS, Session},
     space::{Area, Point, View, native_position},
 };
@@ -51,26 +52,34 @@ pub fn class(h: HWND) -> String {
     let n = unsafe { GetClassNameW(h, name.as_mut_ptr(), name.len() as i32) };
     String::from_utf16_lossy(&name[..n as usize])
 }
-fn eligible(h: HWND) -> bool {
+fn eligible(h: HWND, previous: Option<Fullscreen>) -> Option<Option<Fullscreen>> {
     unsafe {
-        if IsWindowVisible(h) == 0 || IsIconic(h) != 0 || !GetWindow(h, GW_OWNER).is_null() {
-            return false;
+        if IsWindowVisible(h) == 0 || !GetWindow(h, GW_OWNER).is_null() {
+            return None;
         }
         let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
         let style = GetWindowLongW(h, GWL_STYLE) as u32;
-        if ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST) != 0
-            || style & WS_CHILD != 0
-            || (style & (WS_CAPTION | WS_THICKFRAME) == 0 && ex & WS_EX_APPWINDOW == 0)
+        if ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != 0 || style & WS_CHILD != 0 {
+            return None;
+        }
+        let full = fullscreen::read(h, previous);
+        if full.is_none()
+            && (IsIconic(h) != 0
+                || ex & WS_EX_TOPMOST != 0
+                || (style & (WS_CAPTION | WS_THICKFRAME) == 0 && ex & WS_EX_APPWINDOW == 0))
         {
-            return false;
+            return None;
         }
         let mut cloak = 0u32;
         DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, (&mut cloak as *mut u32).cast(), 4);
-        cloak == 0
-            && IsHungAppWindow(h) == 0
+        // IsHungAppWindow can stay set on a game that is presenting frames
+        // and processing window messages. Keep its real surface, never the
+        // shell's replacement window. Moves are dispatched asynchronously.
+        (cloak == 0
             && !matches!(
                 class(h).as_str(),
-                "Progman"
+                "Ghost"
+                    | "Progman"
                     | "WorkerW"
                     | "Shell_TrayWnd"
                     | "Shell_SecondaryTrayWnd"
@@ -78,7 +87,10 @@ fn eligible(h: HWND) -> bool {
                     | "ApplicationManager_DesktopShellWindow"
                     | "Windows.UI.Input.InputSite.WindowClass"
                     | "MultitaskingViewFrame"
-            )
+                    | "XamlExplorerHostIslandWindow"
+                    | "ForegroundStaging"
+            ))
+        .then_some(full)
     }
 }
 
@@ -108,7 +120,7 @@ fn task_manager(h: HWND, pid: u32) -> bool {
 unsafe extern "system" fn collect(h: HWND, p: LPARAM) -> i32 {
     let key = Key::read(h);
     let own = key.pid == std::process::id();
-    if (!own || crate::panel::is_panel(h)) && eligible(h) && (own || !task_manager(h, key.pid)) {
+    if !own || crate::panel::is_panel(h) {
         unsafe {
             (&mut *(p as *mut Vec<Key>)).push(key);
         }
@@ -116,7 +128,8 @@ unsafe extern "system" fn collect(h: HWND, p: LPARAM) -> i32 {
     1
 }
 // The task switcher and the movable canvas have different membership.
-// In particular, an iconic window has no usable live canvas rectangle.
+// Ordinary iconic windows have no usable canvas rectangle. Fullscreen
+// tiles use their monitor's size even while the game is minimized.
 pub fn task_windows() -> Vec<Key> {
     unsafe extern "system" fn collect_task(h: HWND, data: LPARAM) -> i32 {
         unsafe {
@@ -183,6 +196,7 @@ pub struct Entry {
     pub last: (i32, i32),
     pub pinned: bool,
     pub resized: bool,
+    pub full: Option<Fullscreen>,
 }
 
 #[derive(Default)]
@@ -302,12 +316,21 @@ impl Desktop {
         self.sleeping
             .extend(self.items.drain(..).filter(|it| it.key.alive()));
         let mut next = Vec::with_capacity(all.len());
+        let mut new_games = Vec::new();
         for key in all {
             let h = key.hwnd();
+            let previous = self.sleeping.iter().position(|it| it.key == key);
+            let prior_full = previous.and_then(|i| self.sleeping[i].full);
+            let Some(full) = eligible(h, prior_full) else {
+                continue;
+            };
+            if task_manager(h, key.pid) {
+                continue;
+            }
             let Some(mut raw) = bounds(h) else {
                 continue;
             };
-            if raw.size.x < 64. || raw.size.y < 40. {
+            if full.is_none() && (raw.size.x < 64. || raw.size.y < 40.) {
                 continue;
             }
             // GetWindowText on another thread in this process sends WM_GETTEXT
@@ -320,11 +343,31 @@ impl Desktop {
             if text.is_empty() {
                 continue;
             }
-            let prev = self
-                .sleeping
-                .iter()
-                .position(|it| it.key == key)
-                .map(|i| self.sleeping.swap_remove(i));
+            let prev = previous.map(|i| self.sleeping.swap_remove(i));
+            if let Some(game) = full {
+                if prior_full.is_none() {
+                    new_games.push(next.len());
+                }
+                let pos = prev.as_ref().map_or(self.view.origin, |it| it.area.pos);
+                next.push(Entry {
+                    key,
+                    title: text,
+                    full,
+                    area: Area {
+                        pos,
+                        size: game.monitor.size,
+                    },
+                    last: if game.minimized {
+                        prev.as_ref()
+                            .map_or(game.monitor.pos.pixels(), |it| it.last)
+                    } else {
+                        raw.pos.pixels()
+                    },
+                    resized: false,
+                    pinned: self.pinned.contains(&key),
+                });
+                continue;
+            }
             if prev.is_none()
                 && !self.ignored_at_start.contains(&key)
                 && place
@@ -361,6 +404,7 @@ impl Desktop {
             // Only a user/app move changes the world position. A parked window
             // may represent coordinates many screens outside Win32's range.
             if let Some(old) = prev
+                && old.full.is_none()
                 && (old.last == raw.pos.pixels() || !area.visible(self.display.size))
             {
                 area.pos = old.area.pos;
@@ -373,8 +417,28 @@ impl Desktop {
                 area,
                 last: raw.pos.pixels(),
                 resized: false,
+                full: None,
                 pinned: self.pinned.contains(&key),
             });
+        }
+        // Do not cover the applications behind a game. Leave a gap so its
+        // tile stays reachable even if Windows drops it to the bottom of Z order.
+        for index in new_games {
+            let size = next[index].area.size;
+            let mut pos = self.view.origin + Point::new(self.display.size.x as i32 + 48, 0);
+            while let Some(other) = next.iter().find(|it| {
+                !it.pinned
+                    && it.key != next[index].key
+                    && Area {
+                        pos: it.area.pos - pos,
+                        size: it.area.size,
+                    }
+                    .visible(size)
+            }) {
+                // Moving past one window can land on another, regardless of Z order.
+                pos.x = other.area.pos.x + other.area.size.x + 48.;
+            }
+            next[index].area.pos = pos;
         }
         self.items = next;
     }
@@ -387,16 +451,27 @@ impl Desktop {
         self.scan();
         let changed = !previous
             .iter()
-            .map(|i| i.key)
-            .eq(self.items.iter().map(|i| i.key));
+            .map(|i| (i.key, i.full))
+            .eq(self.items.iter().map(|i| (i.key, i.full)));
         let mut saved = Vec::with_capacity(self.items.len());
         for it in &mut self.items {
             if let Some(i) = previous.iter().position(|e| e.key == it.key) {
+                if it.full.is_some() != previous[i].full.is_some() {
+                    saved.push(it.clone());
+                    continue;
+                }
+                if it.full.is_some() {
+                    let mut snapshot = it.clone();
+                    snapshot.area.pos = original[i].area.pos;
+                    saved.push(snapshot);
+                    it.area.pos = previous[i].area.pos;
+                    continue;
+                }
                 saved.push(original[i].clone());
                 *it = previous[i].clone();
             } else {
                 saved.push(it.clone());
-                if !it.pinned && !sleeping.contains(&it.key) {
+                if it.full.is_none() && !it.pinned && !sleeping.contains(&it.key) {
                     let physical = Point::new(it.last.0, it.last.1) - self.display.pos;
                     let half = it.area.size.scale(0.5);
                     it.area.pos = view.world(physical + half) - half;
@@ -410,8 +485,10 @@ impl Desktop {
         if let Some(it) = self.items.iter_mut().find(|it| it.key.id == id) {
             if it.pinned {
                 self.pinned.retain(|k| *k != it.key);
-                it.area.pos =
-                    Point::new(it.last.0, it.last.1) - self.display.pos + self.view.origin;
+                if it.full.is_none() {
+                    it.area.pos =
+                        Point::new(it.last.0, it.last.1) - self.display.pos + self.view.origin;
+                }
             } else {
                 self.session.release(it.key)?;
                 self.pinned.push(it.key);
@@ -437,6 +514,7 @@ impl Desktop {
         let mut changes = Vec::new();
         for it in &self.items {
             if it.pinned
+                || it.full.is_some()
                 || !it.key.alive()
                 || unsafe { IsIconic(it.key.hwnd()) != 0 || IsZoomed(it.key.hwnd()) != 0 }
             {
@@ -449,7 +527,11 @@ impl Desktop {
             let Some(raw) = bounds(it.key.hwnd()) else {
                 continue;
             };
-            if raw.pos.pixels() != it.last {
+            if raw.pos.pixels() != it.last
+                || raw.size.x <= 0.
+                || raw.size.y <= 0.
+                || fullscreen::read(it.key.hwnd(), None).is_some()
+            {
                 continue;
             }
             let axis = |start: f64, len: f64, actual: f64, current: f64, n: f64| {
@@ -495,9 +577,12 @@ impl Desktop {
     pub fn undo_crop(&self, original: &[Entry]) {
         for (it, before) in self.items.iter().zip(original) {
             if it.key == before.key
+                && it.full.is_none()
+                && before.full.is_none()
                 && it.last != before.last
                 && it.key.alive()
                 && unsafe { IsIconic(it.key.hwnd()) } == 0
+                && fullscreen::read(it.key.hwnd(), None).is_none()
             {
                 unsafe {
                     SetWindowPos(
@@ -517,13 +602,14 @@ impl Desktop {
     pub fn commit(&mut self) -> Result<()> {
         self.moves.clear();
         for item in &self.items {
-            if item.pinned {
+            if item.pinned || item.full.is_some() {
                 continue;
             }
             let to = native_position(self.view.project(item.area), self.display);
             if (to != item.last || item.resized)
                 && item.key.alive()
                 && unsafe { IsIconic(item.key.hwnd()) } == 0
+                && fullscreen::read(item.key.hwnd(), None).is_none()
             {
                 self.moves.push((
                     item.key,
@@ -574,12 +660,62 @@ impl Desktop {
             })
         })
     }
+    pub fn active_game(&self) -> Option<&Entry> {
+        let fg = unsafe { GetForegroundWindow() };
+        self.items
+            .iter()
+            .find(|i| i.key.hwnd() == fg && !i.pinned && i.full.is_some_and(|f| !f.minimized))
+    }
+    // Some engines change styles and client size without creating a new HWND
+    // or emitting a move/size-end event. Inspect just the foreground and games
+    // on the idle timer, never on a mouse event.
+    pub fn mode_changed(&self) -> bool {
+        let fg = unsafe { GetForegroundWindow() };
+        self.items.iter().any(|it| {
+            (it.full.is_some() || it.key.hwnd() == fg)
+                && (!it.key.alive() || fullscreen::read(it.key.hwnd(), it.full) != it.full)
+        })
+    }
+    pub fn current_view(&self) -> View {
+        self.active_game()
+            .and_then(|i| i.full.map(|f| f.view(i.area, self.display)))
+            .unwrap_or(self.view)
+    }
+    // A borderless window left behind the selected app would still cover
+    // the entire desktop. Let Windows park it without changing its styles.
+    pub fn park_game(&self, key: Key) {
+        if self
+            .items
+            .iter()
+            .any(|i| i.key == key && i.full.is_some() && !i.pinned)
+            && key.alive()
+            && fullscreen::read(key.hwnd(), None).is_some_and(|f| !f.minimized)
+        {
+            unsafe {
+                ShowWindowAsync(key.hwnd(), SW_SHOWMINNOACTIVE);
+            }
+        }
+    }
     pub fn center(&mut self, id: usize, activate: bool) -> Result<()> {
         let Some(it) = self.items.iter().find(|i| i.key.id == id) else {
             return Ok(());
         };
         let key = it.key;
         if !key.alive() {
+            return Ok(());
+        }
+        if it.full.is_some() {
+            // The presentation view is virtual. Keep the underlying desktop
+            // camera intact so closing a game can't leave every app parked.
+            self.commit()?;
+            if activate {
+                unsafe {
+                    if IsIconic(key.hwnd()) != 0 {
+                        ShowWindowAsync(key.hwnd(), SW_RESTORE);
+                    }
+                    SetForegroundWindow(key.hwnd());
+                }
+            }
             return Ok(());
         }
         if !it.pinned {

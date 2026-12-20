@@ -140,6 +140,11 @@ impl Saved {
                 return;
             }
             let h = self.key.hwnd();
+            // This application may have changed video mode since capture.
+            // Its old windowed placement must not move a live swap chain.
+            if crate::fullscreen::read(h, None).is_some() {
+                return;
+            }
             let minimized = IsIconic(h) != 0;
             if minimized || self.maximized {
                 let mut p = WINDOWPLACEMENT {

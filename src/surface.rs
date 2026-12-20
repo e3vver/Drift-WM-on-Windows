@@ -311,13 +311,32 @@ fn attach_wallpaper(dest: HWND, width: i32, height: i32) -> Option<Thumbnail> {
         (DwmUpdateThumbnailProperties(handle, &props) >= 0).then_some(layer)
     }
 }
-impl Drop for Thumbnail {
-    fn drop(&mut self) {
+impl Thumbnail {
+    fn disconnect(&mut self) {
         if self.handle != 0 {
             unsafe {
                 DwmUnregisterThumbnail(self.handle);
             }
+            self.handle = 0;
+            self.visible = false;
         }
+    }
+    fn read_size(&mut self) -> bool {
+        let mut size = SIZE::default();
+        if self.handle == 0
+            || unsafe { DwmQueryThumbnailSourceSize(self.handle, &mut size) } < 0
+            || size.cx <= 0
+            || size.cy <= 0
+        {
+            return false;
+        }
+        self.size = size;
+        true
+    }
+}
+impl Drop for Thumbnail {
+    fn drop(&mut self) {
+        self.disconnect();
     }
 }
 
@@ -326,6 +345,8 @@ fn clipped(area: Area, size: SIZE, width: i32, height: i32) -> Option<(RECT, REC
     let (w, h) = area.size.pixels();
     if w <= 0
         || h <= 0
+        || size.cx <= 0
+        || size.cy <= 0
         || x >= width
         || y >= height
         || x.saturating_add(w) <= 0
@@ -341,11 +362,14 @@ fn clipped(area: Area, size: SIZE, width: i32, height: i32) -> Option<(RECT, REC
     };
     let sx = |p| ((p - x) as f64 * size.cx as f64 / w as f64).round() as i32;
     let sy = |p| ((p - y) as f64 * size.cy as f64 / h as f64).round() as i32;
+    // Even a one-pixel sliver must select a non-empty source rectangle.
+    let left = sx(dst.left).min(size.cx - 1);
+    let top = sy(dst.top).min(size.cy - 1);
     let src = RECT {
-        left: sx(dst.left),
-        top: sy(dst.top),
-        right: sx(dst.right),
-        bottom: sy(dst.bottom),
+        left,
+        top,
+        right: sx(dst.right).max(left + 1),
+        bottom: sy(dst.bottom).max(top + 1),
     };
     Some((dst, src))
 }
@@ -417,9 +441,10 @@ impl Canvas {
             unsafe {
                 if DwmRegisterThumbnail(self.surface.h, entry.key.hwnd(), &mut thumb.handle) < 0 {
                     thumb.handle = 0;
-                } else if DwmQueryThumbnailSourceSize(thumb.handle, &mut thumb.size) < 0 {
-                    (thumb.size.cx, thumb.size.cy) = entry.area.size.pixels();
                 }
+            }
+            if !thumb.read_size() {
+                (thumb.size.cx, thumb.size.cy) = entry.area.size.pixels();
             }
             if thumb.handle == 0 {
                 self.failures += 1;
@@ -492,7 +517,11 @@ impl Canvas {
                         continue;
                     }
                     self.failures += 1;
+                    t.disconnect();
                 }
+                // Explorer's DWM layer sits above our GDI fallback label.
+                // Leave the failed tile identifiable and clickable until retry.
+                self.wallpaper = None;
                 self.redraw = true;
                 s.fill(dst, 0x2b2929);
                 s.text(&entry.title, dst, 0xf6f6f6);
@@ -522,6 +551,14 @@ impl Canvas {
         }
         if let Some(scene) = &mut self.sharp {
             scene.refresh(self.surface.h, items);
+        } else if self.thumbs.iter_mut().any(|t| {
+            items
+                .get(t.index)
+                .is_some_and(|it| view.project(it.area).visible(display.size) && !t.read_size())
+        }) {
+            // A mode change can invalidate a DWM registration without
+            // destroying its HWND. Rebuild in Z order, only after motion stops.
+            let _ = self.prepare(display, items, style);
         }
         self.render(display, view, items, style);
     }
@@ -549,6 +586,14 @@ impl Canvas {
         self.thumbs.clear();
         self.wallpaper = None;
         self.standard(items, 0);
+    }
+    #[cfg(test)]
+    pub fn lose_thumbnail_for_test(&mut self, index: usize) {
+        self.thumbs
+            .iter_mut()
+            .find(|t| t.index == index)
+            .unwrap()
+            .disconnect();
     }
 }
 // A stationary pointer does not necessarily generate another mouse move
@@ -636,5 +681,19 @@ mod tests {
             )
             .is_none()
         );
+    }
+    #[test]
+    fn partial_pixel_at_the_screen_edge() {
+        let a = Area {
+            pos: Point::new(-8191, -2047),
+            size: Point::new(8192, 2048),
+        };
+        let (dst, src) = clipped(a, SIZE { cx: 320, cy: 240 }, 1920, 1080).unwrap();
+        assert_eq!((dst.right, dst.bottom), (1, 1));
+        assert_eq!(
+            (src.left, src.top, src.right, src.bottom),
+            (319, 239, 320, 240)
+        );
+        assert!(clipped(a, SIZE::default(), 1920, 1080).is_none());
     }
 }

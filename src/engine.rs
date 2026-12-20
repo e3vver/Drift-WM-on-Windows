@@ -105,6 +105,8 @@ struct Preview {
     inspect: Option<View>,
     target: f64,
     anchor: Point,
+    enter_game: Option<session::Key>,
+    from_game: Option<session::Key>,
     last: Instant,
 }
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -215,8 +217,9 @@ struct Engine {
     dock: Dock,
     prefs: Preferences,
     preview: Option<Preview>,
-    handoff: Option<Instant>,
+    handoff: Option<(Instant, Option<session::Key>)>,
     switching: Option<(Instant, bool)>,
+    last_game: Option<session::Key>,
     bar_since: Option<Instant>,
     restoring: Option<(session::Key, Instant)>,
     drag: Option<Drag>,
@@ -228,10 +231,11 @@ struct Engine {
 }
 impl Engine {
     fn new(prefs: Preferences, out: Output) -> Result<Self> {
+        Self::with_desktop(prefs, out, Desktop::new(), Input::start()?)
+    }
+    fn with_desktop(prefs: Preferences, out: Output, desk: Desktop, input: Input) -> Result<Self> {
         let canvas = Canvas::new()?;
         let dock = Dock::new()?;
-        let input = Input::start()?;
-        let desk = Desktop::new();
         let mut this = Self {
             input,
             desk,
@@ -242,6 +246,7 @@ impl Engine {
             preview: None,
             handoff: None,
             switching: None,
+            last_game: None,
             bar_since: None,
             restoring: None,
             drag: None,
@@ -262,7 +267,7 @@ impl Engine {
             SetTimer(this.canvas.surface.h, 34, 200, None);
         }
         this.desk.scan();
-        this.dock.show(prefs.dock, &this.desk.items)?;
+        this.sync_dock()?;
         this.publish();
         Ok(this)
     }
@@ -297,7 +302,7 @@ impl Engine {
             .preview
             .as_ref()
             .map(|p| p.view)
-            .unwrap_or(self.desk.view);
+            .unwrap_or_else(|| self.desk.current_view());
         if let Ok(mut guard) = self.out.lock() {
             *guard = Some(Snapshot {
                 items: self.desk.items.clone(),
@@ -315,6 +320,24 @@ impl Engine {
             SetTimer(self.canvas.surface.h, 33, 50, None);
         }
     }
+    fn sync_dock(&mut self) -> Result<()> {
+        let playing = self.desk.active_game().map(|it| it.key);
+        if self.active
+            && let Some(key) = playing
+        {
+            self.last_game = Some(key);
+        }
+        let show = self.active && (playing.is_none() || self.preview.is_some());
+        self.dock
+            .show(if show { self.prefs.dock } else { 0 }, &self.desk.items)
+    }
+    fn leave_game(&mut self, selected: Option<usize>) {
+        if let Some(game) = self.last_game.take()
+            && selected != Some(game.id)
+        {
+            self.desk.park_game(game);
+        }
+    }
     fn scan(&mut self) -> Result<()> {
         if self.drag.as_ref().is_some_and(|d| d.item.is_some()) || self.handoff.is_some() {
             return Ok(());
@@ -326,7 +349,6 @@ impl Engine {
                 self.dirty = true;
                 self.refresh = true;
             }
-            self.dock.show(self.prefs.dock, &self.desk.items)?;
         } else {
             self.desk.scan_active(self.active);
             if let Some((key, started)) = self.restoring.take()
@@ -348,13 +370,9 @@ impl Engine {
                     self.desk.center(key.id, true)?;
                 }
             }
-            self.dock.show(
-                if self.active { self.prefs.dock } else { 0 },
-                &self.desk.items,
-            )?;
             self.refresh = true;
         }
-        Ok(())
+        self.sync_dock()
     }
     fn open(&mut self, fit: bool) -> Result<()> {
         self.restoring = None;
@@ -371,6 +389,7 @@ impl Engine {
             self.status = "Слой обоев недоступен. Включён графитовый фон.".into();
         }
         let size = self.desk.display.size;
+        let from_game = self.desk.active_game().map(|it| it.key);
         let view = if fit {
             View::fit(
                 self.desk.items.iter().filter(|i| !i.pinned).map(|i| i.area),
@@ -378,7 +397,7 @@ impl Engine {
                 self.desk.view,
             )
         } else {
-            self.desk.view
+            self.desk.current_view()
         };
         self.preview = Some(Preview {
             original: self.desk.items.clone(),
@@ -386,12 +405,17 @@ impl Engine {
             inspect: None,
             target: view.zoom,
             anchor: Point::ZERO,
+            enter_game: None,
+            from_game,
             last: Instant::now(),
         });
         if !input::escape(true) {
             self.status = "Esc занята. Для отмены нажмите ПКМ на фоне".into();
         }
         input::configure(true, self.prefs, true);
+        if from_game.is_some() {
+            self.sync_dock()?;
+        }
         self.dirty = true;
         Ok(())
     }
@@ -408,6 +432,7 @@ impl Engine {
         input::escape(false);
         input::configure(self.active, self.prefs, false);
         let result = if commit {
+            self.leave_game(focus);
             if let Some(id) = focus {
                 self.desk.center(id, true)
             } else {
@@ -418,21 +443,45 @@ impl Engine {
         } else {
             self.desk.undo_crop(&p.original);
             self.desk.items = p.original.clone();
-            Ok(())
+            if self.active
+                && let Some(key) = p.from_game
+                && key.alive()
+                && self
+                    .desk
+                    .items
+                    .iter()
+                    .any(|it| it.key == key && it.full.is_some())
+                && unsafe { GetForegroundWindow() } == self.canvas.surface.h
+            {
+                self.desk.center(key.id, true)
+            } else {
+                Ok(())
+            }
         };
         if result.is_err() {
             self.desk.undo_crop(&p.original);
         }
-        // An asynchronous move can finish several refreshes later on a
-        // maximized browser. Cover the change until Win32 catches up.
-        if commit && result.is_ok() && self.canvas.surface.shown && self.desk.positions_pending() {
+        // A restored game can briefly have neither an iconic flag nor
+        // its full client rectangle. Cover the transition with its own
+        // aligned preview, without blocking the window or input threads.
+        let game = self.desk.items.iter().find_map(|it| {
+            let full = it.full?;
+            (Some(it.key.id) == focus && !it.pinned)
+                .then(|| (it.key, full.view(it.area, self.desk.display)))
+        });
+        if commit
+            && result.is_ok()
+            && self.canvas.surface.shown
+            && (self.desk.positions_pending()
+                || game.is_some_and(|(k, _)| !crate::fullscreen::presenting(k.hwnd())))
+        {
             self.canvas.render(
                 self.desk.display,
-                self.desk.view,
+                game.map_or(self.desk.view, |(_, view)| view),
                 &self.desk.items,
                 self.prefs.style,
             );
-            self.handoff = Some(Instant::now());
+            self.handoff = Some((Instant::now(), game.map(|(k, _)| k)));
             self.dirty = true;
         } else {
             self.canvas.close();
@@ -450,6 +499,7 @@ impl Engine {
         }
     }
     fn reset(&mut self) -> Result<()> {
+        self.last_game = None;
         self.switching = None;
         self.restoring = None;
         self.finish_handoff();
@@ -472,6 +522,15 @@ impl Engine {
         self.restoring = None;
         if !key.alive() {
             return self.scan();
+        }
+        if self
+            .desk
+            .items
+            .iter()
+            .any(|i| i.key == key && i.full.is_some())
+            && unsafe { GetForegroundWindow() } != key.hwnd()
+        {
+            return self.command(Command::Focus(id));
         }
         if unsafe { IsIconic(key.hwnd()) } != 0 {
             unsafe {
@@ -535,6 +594,7 @@ impl Engine {
             Command::Focus(id) if self.active => {
                 self.close(false, None)?;
                 self.desk.scan();
+                self.leave_game(Some(id));
                 self.desk.center(id, true)?;
                 self.schedule_scan();
             }
@@ -573,11 +633,16 @@ impl Engine {
             return Ok(());
         }
         self.open(false)?;
+        let game = self.pick(at).and_then(|(i, _)| {
+            let item = &self.desk.items[i];
+            item.full.map(|_| item.key)
+        });
         if let Some(p) = &mut self.preview {
             if p.target == p.view.zoom {
                 p.last = Instant::now();
             }
             p.target = crate::space::wheel_target(p.target, self.prefs.step(), ticks);
+            p.enter_game = game.filter(|_| ticks > 0. && p.target >= 1.);
             p.anchor = at;
             self.dirty = true;
         }
@@ -603,7 +668,8 @@ impl Engine {
                 continue;
             }
             let edge = Edges::hit(a, at);
-            if edge != Edges::default()
+            if it.full.is_none()
+                && edge != Edges::default()
                 && unsafe { GetWindowLongW(it.key.hwnd(), GWL_STYLE) } as u32 & WS_THICKFRAME != 0
             {
                 return Some((i, edge));
@@ -715,6 +781,7 @@ impl Engine {
         drag.last = at;
         drag.moved = true;
         if let Some(p) = &mut self.preview {
+            p.enter_game = None;
             if let Some(i) = drag.item {
                 let item = &mut self.desk.items[i];
                 if drag.edges != Edges::default() {
@@ -799,6 +866,8 @@ impl Engine {
                     p.view.pan(delta);
                 } else {
                     self.desk.scan();
+                    self.desk.view = self.desk.current_view();
+                    self.leave_game(None);
                     self.desk.view.pan(delta);
                 }
                 self.dirty = true;
@@ -810,8 +879,14 @@ impl Engine {
         Ok(())
     }
     fn frame(&mut self) -> Result<()> {
-        if let Some(start) = self.handoff {
-            if !self.desk.positions_pending() || start.elapsed().as_millis() >= 55 {
+        if let Some((start, game)) = self.handoff {
+            let elapsed = start.elapsed().as_millis();
+            let waiting = if let Some(key) = game {
+                elapsed < 180 && key.alive() && !crate::fullscreen::presenting(key.hwnd())
+            } else {
+                elapsed < 55 && self.desk.positions_pending()
+            };
+            if !waiting {
                 self.finish_handoff();
             }
             return Ok(());
@@ -837,7 +912,16 @@ impl Engine {
                 p.view.zoom_to(p.anchor, zoom);
             }
             if p.view.zoom >= 1. && p.target >= 1. && self.drag.is_none() {
-                return self.close(true, None);
+                let focus = p.enter_game.filter(|&key| {
+                    self.desk.items.iter().any(|it| {
+                        it.key == key
+                            && it.full.is_some()
+                            && !it.pinned
+                            && it.key.alive()
+                            && it.area.contains(p.view.world(p.anchor))
+                    })
+                });
+                return self.close(true, focus.map(|key| key.id));
             }
             self.dirty = p.view.zoom != p.target;
             self.canvas.render(
@@ -864,6 +948,13 @@ impl Engine {
             self.update_pointer();
         }
         if opening && self.canvas.surface.shown {
+            if self.preview.as_ref().is_some_and(|p| p.from_game.is_some()) {
+                // A game can own raw input or confine the pointer. Let it
+                // release capture normally when the user opens the overview.
+                unsafe {
+                    SetForegroundWindow(self.canvas.surface.h);
+                }
+            }
             self.dock.surface.keep_visible();
             self.dock.tray.keep_visible();
         }
@@ -947,6 +1038,7 @@ impl Engine {
         if self.preview.is_some() {
             self.close(true, Some(key.id))?;
         } else {
+            self.leave_game(Some(key.id));
             self.desk.center(key.id, false)?;
             self.refresh = true;
             self.schedule_scan();
@@ -1082,6 +1174,9 @@ impl Engine {
                 }
             }
             WM_TIMER if on_canvas && wp == 34 => {
+                if self.active && self.drag.is_none() && !self.dirty && self.desk.mode_changed() {
+                    self.scan()?;
+                }
                 if self.drag.is_none()
                     && !self.dirty
                     && let Some(p) = &mut self.preview
@@ -1090,13 +1185,15 @@ impl Engine {
                     // window surface or finish an earlier asynchronous resize.
                     let mut changed = false;
                     for (it, original) in self.desk.items.iter_mut().zip(&mut p.original) {
-                        if it.pinned || !it.key.alive() {
+                        if it.pinned || it.full.is_some() || !it.key.alive() {
                             continue;
                         }
                         let Some(bounds) = crate::desktop::bounds(it.key.hwnd()) else {
                             continue;
                         };
-                        if bounds.size != original.area.size
+                        if bounds.size.x > 0.
+                            && bounds.size.y > 0.
+                            && bounds.size != original.area.size
                             && unsafe { IsIconic(it.key.hwnd()) } == 0
                         {
                             original.area.size = bounds.size;
@@ -1209,8 +1306,13 @@ impl Engine {
             }
             n if n == WM_APP + 21 => match wp as u32 {
                 WM_DISPLAYCHANGE => {
-                    self.reset()?;
-                    self.desk.display = screen();
+                    let next = screen();
+                    if self.desk.display != next {
+                        self.close(false, None)?;
+                        self.desk.view.origin =
+                            self.desk.view.origin + next.pos - self.desk.display.pos;
+                        self.desk.display = next;
+                    }
                     self.scan()?;
                 }
                 SHOW_PANEL => {
@@ -1309,30 +1411,138 @@ pub fn raise_existing(action: &str) -> Result<()> {
 }
 
 #[cfg(test)]
+pub(crate) fn exercise_game(desk: Desktop) -> Result<Desktop> {
+    use crate::desktop::bounds;
+    use std::{collections::HashSet, time::Duration};
+    use windows_sys::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+    ensure!(desk.session.isolated && desk.items.len() == 1);
+    let key = desk.items[0].key;
+    let h = key.hwnd();
+    let full = desk.items[0].full.is_some();
+    let before = bounds(h).unwrap();
+    let old = desk.items[0].area;
+    let mut e = Engine::with_desktop(
+        Preferences {
+            smooth: true,
+            style: 1,
+            ..Default::default()
+        },
+        Output::default(),
+        desk,
+        Input::detached(),
+    )?;
+    e.open(true)?;
+    e.frame()?;
+    let view = e.preview.as_ref().unwrap().view;
+    let screen = e.desk.display;
+    let src = view.project(old);
+    let anchor = src.center();
+    let sample = |a: Area| {
+        let mut colors = HashSet::new();
+        unsafe {
+            DwmFlush();
+            DwmFlush();
+            let dc = GetDC(null_mut());
+            for i in 1..16 {
+                for j in 1..10 {
+                    let (x, y) = (screen.pos
+                        + a.pos
+                        + Point {
+                            x: a.size.x * i as f64 / 16.,
+                            y: a.size.y * j as f64 / 10.,
+                        })
+                    .pixels();
+                    colors.insert(GetPixel(dc, x, y));
+                }
+            }
+            ReleaseDC(null_mut(), dc);
+        }
+        colors.len()
+    };
+    let colors = sample(src);
+    println!(
+        "game full={full}, iconic={}, HQ={}, colors={colors}, visible={:?}",
+        unsafe { IsIconic(h) },
+        e.canvas.high_quality(),
+        src
+    );
+    ensure!(
+        e.canvas.updates > 0 && e.canvas.failures == 0,
+        "Missing source"
+    );
+    ensure!(colors > 1, "No visible game frame");
+    ensure!(e.pick(anchor).is_some());
+    let delta = Point::new(56, 38);
+    e.start(anchor, true)?;
+    e.motion(anchor + delta, true);
+    e.frame()?;
+    e.end(anchor + delta, true)?;
+    e.frame()?;
+    let moved = view.project(e.desk.items[0].area);
+    ensure!((moved.pos - src.pos).pixels() == delta.pixels());
+    ensure!(
+        bounds(h) == Some(before),
+        "Native window moved during preview"
+    );
+    let pos = e.desk.items[0].area.pos;
+    e.zoom(moved.center(), 40.)?;
+    let zooming = Instant::now();
+    while e.preview.is_some() {
+        e.frame()?;
+        ensure!(
+            zooming.elapsed() < Duration::from_secs(2),
+            "Zoom did not finish"
+        );
+        unsafe {
+            DwmFlush();
+        }
+    }
+    let start = Instant::now();
+    while unsafe { IsIconic(h) != 0 }
+        || (full && !crate::fullscreen::presenting(h))
+        || e.desk.positions_pending()
+        || e.handoff.is_some()
+    {
+        if e.handoff.is_some() {
+            e.frame()?;
+        }
+        ensure!(start.elapsed() < Duration::from_secs(3), "Restore timeout");
+        thread::sleep(Duration::from_millis(5));
+    }
+    ensure!(e.desk.items[0].area.pos == pos && !e.canvas.surface.shown);
+    if full {
+        ensure!(crate::fullscreen::read(h, None).is_some_and(|f| !f.minimized));
+    } else {
+        ensure!(bounds(h).is_some_and(|r| r.size == before.size));
+    }
+    println!(
+        "native after zoom: {:?}, tile={:?}, foreground={}",
+        bounds(h),
+        pos,
+        unsafe { GetForegroundWindow() == h }
+    );
+    Ok(e.desk)
+}
+
+#[cfg(test)]
 #[test]
 #[ignore = "Optional browser fixture in temporary test profile"]
 fn browser_motion() -> Result<()> {
     use crate::desktop::{bounds, class};
     use std::time::Duration;
-    let Ok(pid) = std::env::var("EVERWM_TEST_BROWSER_PID") else {
-        return Ok(());
-    };
-    let pid = pid.parse::<u32>()?;
-    let mut e = Engine::new(
-        Preferences {
-            taskbar: 0,
-            ..Default::default()
-        },
-        Output::default(),
-    )?;
-    e.desk.session.isolated = true;
-    e.desk
-        .items
+    let pid = std::env::var("EVERWM_TEST_BROWSER_PID")?.parse::<u32>()?;
+    let mut desk = Desktop::new();
+    desk.scan_active(false);
+    desk.session.isolated = true;
+    desk.items
         .retain(|i| i.key.pid == pid && i.title.contains("EverWM-Test-Canvas"));
-    ensure!(
-        e.desk.items.len() == 1,
-        "Need one temporary browser fixture"
-    );
+    ensure!(desk.items.len() == 1, "Need one temporary browser fixture");
+    let mut e = Engine::with_desktop(
+        Preferences::default(),
+        Output::default(),
+        desk,
+        Input::detached(),
+    )?;
     let key = e.desk.items[0].key;
     let h = key.hwnd();
     let original = bounds(h).unwrap();

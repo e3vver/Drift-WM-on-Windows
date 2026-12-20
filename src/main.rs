@@ -4,6 +4,7 @@
 compile_error!("EverWM requires Windows x64.");
 mod desktop;
 mod engine;
+mod fullscreen;
 mod input;
 mod panel;
 mod popup;

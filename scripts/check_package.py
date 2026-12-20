@@ -6,7 +6,7 @@ from zipfile import ZipFile
 root = Path(__file__).resolve().parent.parent
 stage = root / "target" / "package"
 dist = root / "dist"
-version = "0.2.4"
+version = "0.2.5"
 exe = stage / "EverWM.exe"
 raw = exe.read_bytes()
 assert raw[:2] == b"MZ" and raw == (root / "target/release/EverWM.exe").read_bytes()
