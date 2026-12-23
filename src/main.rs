@@ -46,7 +46,15 @@ fn run() -> Result<()> {
         return Ok(());
     }
     let action = args.first().map(String::as_str).unwrap_or_default();
-    let Some(_instance) = session::Instance::acquire() else {
+    let restarting = action == "--restart-elevated" && shell::elevated();
+    let start = std::time::Instant::now();
+    let mut instance = session::Instance::acquire();
+    // The old instance restores the desktop only after UAC was accepted.
+    while restarting && instance.is_none() && start.elapsed().as_secs() < 10 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        instance = session::Instance::acquire();
+    }
+    let Some(_instance) = instance else {
         if args.iter().any(|s| s == "--tray") {
             return Ok(());
         }
@@ -110,7 +118,12 @@ fn run() -> Result<()> {
     let home = MenuItem::new("Вернуть все окна", true, None);
     let pause = MenuItem::new("Пауза / продолжить", true, None);
     let quit = MenuItem::new("Выход", true, None);
-    menu.append_items(&[&open, &overview, &home, &pause, &startup, &quit])?;
+    let admin = MenuItem::new("Перезапустить от имени администратора", true, None);
+    menu.append_items(&[&open, &overview, &home, &pause, &startup])?;
+    if !shell::elevated() {
+        menu.append(&admin)?;
+    }
+    menu.append(&quit)?;
     let _tray = TrayIconBuilder::new()
         .with_tooltip("EverWM")
         .with_menu(Box::new(menu))
@@ -127,6 +140,7 @@ fn run() -> Result<()> {
         pause.id().clone(),
         quit.id().clone(),
         startup.id().clone(),
+        admin.id().clone(),
     ];
     let weak = ui.as_weak();
     let ctrl = worker.control.clone();
@@ -141,6 +155,17 @@ fn run() -> Result<()> {
             Some(4) => {
                 let _ = weak.upgrade_in_event_loop(|u| {
                     u.invoke_act("startup".into(), i32::from(!u.get_startup()))
+                });
+            }
+            Some(5) => {
+                let _ = weak.upgrade_in_event_loop(|u| match shell::restart_elevated() {
+                    Ok(()) => {
+                        let _ = slint::quit_event_loop();
+                    }
+                    Err(e) => {
+                        show(&u);
+                        u.set_alert(e.to_string().into());
+                    }
                 });
             }
             _ => {

@@ -33,6 +33,9 @@ static TARGET: AtomicU32 = AtomicU32::new(0);
 static FLAGS: AtomicU32 = AtomicU32::new(0);
 pub const BAR_SHOWN: u32 = WM_APP + 8;
 pub const TASK_SWITCH: u32 = WM_APP + 9;
+pub const INTERRUPT: u32 = WM_APP + 10;
+const CLEAR_GESTURE: u32 = WM_APP + 11;
+pub const DESKTOP_SWITCH: u32 = WM_APP + 12;
 thread_local! {
     static GESTURE:Cell<Option<Gesture>>=const {Cell::new(None)};
 }
@@ -261,7 +264,9 @@ pub fn scanned() {
 fn wanted(p: POINT, flags: u32) -> bool {
     if flags & OVERVIEW != 0 {
         return unsafe {
-            desktop::class(WindowFromPoint(p)) == "EverWM.Canvas.v1" || GESTURE.get().is_some()
+            desktop::class(WindowFromPoint(p)) == "EverWM.Canvas.v1"
+                || GESTURE.get().is_some()
+                || (flags & ALT != 0 && down(VK_MENU))
         };
     }
     if flags == 0 || down(VK_CONTROL) || down(VK_SHIFT) || down(VK_LWIN) || down(VK_RWIN) {
@@ -286,6 +291,18 @@ fn wanted(p: POINT, flags: u32) -> bool {
             )
     }
 }
+// Button-up may be lost on the secure desktop or when another process takes
+// capture. A fresh press of the same button cannot continue the old gesture.
+fn interrupted(left: bool, msg: u32) -> bool {
+    msg == if left { WM_LBUTTONDOWN } else { WM_MBUTTONDOWN }
+}
+
+fn interrupt() {
+    if GESTURE.take().is_some() {
+        post(INTERRUPT, 0, 0);
+    }
+}
+
 // On this thread never perform window moves, DWM calls, I/O or synchronous
 // messages to the renderer. At most one unprocessed move is queued.
 unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -295,6 +312,9 @@ unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let e = &*(lp as *const MSLLHOOKSTRUCT);
             let flags = FLAGS.load(Acquire);
             let pos = Point::new(e.pt.x, e.pt.y);
+            if GESTURE.get().is_some_and(|g| interrupted(g.left, msg)) {
+                interrupt();
+            }
             if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
                 crate::popup::outside(e.pt);
             }
@@ -354,6 +374,10 @@ unsafe extern "system" fn event(
     _: u32,
     _: u32,
 ) {
+    if ev == EVENT_SYSTEM_DESKTOPSWITCH {
+        post(DESKTOP_SWITCH, 0, 0);
+        return;
+    }
     if matches!(ev, EVENT_SYSTEM_SWITCHSTART | EVENT_SYSTEM_SWITCHEND) {
         post(TASK_SWITCH, 0, 0);
         return;
@@ -422,6 +446,10 @@ impl Input {
                 }
                 let _ = tx.send(GetCurrentThreadId());
                 while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                    if msg.message == CLEAR_GESTURE && msg.hwnd.is_null() {
+                        GESTURE.set(None);
+                        continue;
+                    }
                     if msg.message == WM_INPUT && msg.hwnd == sink {
                         raw_packet(msg.lParam as HRAWINPUT);
                     }
@@ -435,6 +463,7 @@ impl Input {
         let mut events = Vec::new();
         for (first, last) in [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH),
             (EVENT_SYSTEM_SWITCHSTART, EVENT_SYSTEM_SWITCHEND),
             (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
@@ -475,6 +504,13 @@ impl Input {
         }
         this.keys(true);
         Ok(this)
+    }
+    pub fn clear_gesture(&self) {
+        if self.id != 0 {
+            unsafe {
+                PostThreadMessageW(self.id, CLEAR_GESTURE, 0, 0);
+            }
+        }
     }
     pub fn keys(&mut self, active: bool) {
         for (i, _) in self.shortcuts.drain(..) {
@@ -529,6 +565,14 @@ impl Drop for Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lost_button_up_can_restart_a_drag() {
+        assert!(interrupted(false, WM_MBUTTONDOWN));
+        assert!(interrupted(true, WM_LBUTTONDOWN));
+        assert!(!interrupted(false, WM_MOUSEMOVE));
+        assert!(!interrupted(true, WM_MOUSEWHEEL));
+        assert!(!interrupted(false, WM_LBUTTONDOWN));
+    }
     #[test]
     fn signed_pointer_round_trip() {
         for (x, y) in [(-3840, 120), (-202, -490), (135, 22), (0, 0)] {

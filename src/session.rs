@@ -136,7 +136,10 @@ impl Saved {
     }
     fn restore(&self) {
         unsafe {
-            if !self.key.alive() || created(self.key.pid) != Some(self.birth) {
+            if !self.key.alive()
+                || created(self.key.pid) != Some(self.birth)
+                || !crate::shell::can_manage(self.key.pid)
+            {
                 return;
             }
             let h = self.key.hwnd();
@@ -328,6 +331,9 @@ impl Session {
     pub fn protect(&mut self, changes: &mut Vec<crate::desktop::Move>) -> Result<()> {
         let old = self.windows.len();
         changes.retain(|(key, from, _, _)| {
+            if !key.alive() || !crate::shell::can_manage(key.pid) {
+                return false;
+            }
             if self.windows.iter().any(|w| w.key == *key) {
                 return true;
             }

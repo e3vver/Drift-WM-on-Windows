@@ -130,6 +130,93 @@ pub fn shortcut(key: u8) {
 use crate::session::Key;
 use windows_sys::Win32::System::Threading::*;
 
+// Compare mandatory integrity levels before managing a foreign HWND. Access
+// denied or a process disappearing during enumeration must fail closed.
+fn integrity(pid: u32) -> Option<u32> {
+    use windows_sys::Win32::Security::*;
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let process = Process(handle);
+        let mut token = null_mut();
+        if OpenProcessToken(process.0, TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let token = Process(token);
+        // Keep both the label and the SID it points at alive and pointer-aligned.
+        let mut buf = [0usize; 16];
+        let mut bytes = 0;
+        if GetTokenInformation(
+            token.0,
+            TokenIntegrityLevel,
+            buf.as_mut_ptr().cast(),
+            size_of_val(&buf) as u32,
+            &mut bytes,
+        ) == 0
+        {
+            return None;
+        }
+        let sid = (*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+        if IsValidSid(sid) == 0 {
+            return None;
+        }
+        let last = (*GetSidSubAuthorityCount(sid)).checked_sub(1)?;
+        Some(*GetSidSubAuthority(sid, last.into()))
+    }
+}
+
+fn own_level() -> Option<u32> {
+    static LEVEL: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| integrity(std::process::id()))
+}
+fn allowed(own: Option<u32>, other: Option<u32>) -> bool {
+    matches!((own, other), (Some(a), Some(b)) if a >= b)
+}
+pub fn can_manage(pid: u32) -> bool {
+    pid == std::process::id() || allowed(own_level(), integrity(pid))
+}
+pub fn elevated() -> bool {
+    own_level().is_some_and(|level| level >= 0x3000) // SECURITY_MANDATORY_HIGH_RID
+}
+
+pub fn restart_elevated() -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let exe: Vec<_> = std::env::current_exe()?
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    let result = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            w!("runas"),
+            exe.as_ptr(),
+            w!("--restart-elevated"),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    ensure!(
+        result as usize > 32,
+        "Перезапуск отменён или недоступен. EverWM продолжает работу."
+    );
+    Ok(())
+}
+
+#[test]
+fn integrity_boundaries() {
+    assert!(own_level().is_some());
+    assert!(allowed(Some(0x3000), Some(0x3000)));
+    assert!(allowed(Some(0x3000), Some(0x2000)));
+    assert!(!allowed(Some(0x2000), Some(0x3000)));
+    assert!(!allowed(Some(0x3000), None));
+    assert!(!allowed(None, Some(0x2000)));
+    assert!(!can_manage(0));
+}
+
 pub fn task_manager() -> Result<()> {
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
     let mut buf = [0u16; 512];

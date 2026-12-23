@@ -17,7 +17,7 @@ use windows_sys::Win32::{
     System::Threading::GetCurrentThreadId,
     UI::{
         Input::KeyboardAndMouse::{
-            GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON, VK_MENU,
+            GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON, VK_MENU, VK_RBUTTON,
         },
         WindowsAndMessaging::*,
     },
@@ -101,6 +101,7 @@ impl Drop for Worker {
 
 struct Preview {
     original: Vec<Entry>,
+    arrivals: Vec<session::Key>,
     view: View,
     inspect: Option<View>,
     target: f64,
@@ -266,7 +267,7 @@ impl Engine {
         unsafe {
             SetTimer(this.canvas.surface.h, 34, 200, None);
         }
-        this.desk.scan();
+        this.desk.scan()?;
         this.sync_dock()?;
         this.publish();
         Ok(this)
@@ -309,7 +310,15 @@ impl Engine {
                 view: v,
                 display: self.desk.display,
                 active: self.active,
-                status: self.status.clone(),
+                status: if self.status.is_empty()
+                    && self.active
+                    && self.desk.restricted
+                    && !crate::shell::elevated()
+                {
+                    "Часть окон недоступна. Для программ с правами администратора перезапустите EverWM через трей.".into()
+                } else {
+                    self.status.clone()
+                },
                 prefs: self.prefs,
             });
         }
@@ -343,14 +352,17 @@ impl Engine {
             return Ok(());
         }
         if let Some(p) = &mut self.preview {
-            if self.desk.sync_preview(p.view, &mut p.original) {
+            if self
+                .desk
+                .sync_preview(&mut p.view, &mut p.original, &mut p.arrivals)
+            {
                 self.canvas
                     .prepare(self.desk.display, &self.desk.items, self.prefs.style)?;
                 self.dirty = true;
                 self.refresh = true;
             }
         } else {
-            self.desk.scan_active(self.active);
+            self.desk.scan_active(self.active)?;
             if let Some((key, started)) = self.restoring.take()
                 && key.alive()
                 && started.elapsed().as_secs_f32() < 1.5
@@ -381,7 +393,7 @@ impl Engine {
             return Ok(());
         }
         self.drag = None;
-        self.desk.scan();
+        self.desk.scan()?;
         self.canvas.auto_hide = self.prefs.system_bar() == 1;
         self.canvas
             .prepare(self.desk.display, &self.desk.items, self.prefs.style)?;
@@ -401,6 +413,7 @@ impl Engine {
         };
         self.preview = Some(Preview {
             original: self.desk.items.clone(),
+            arrivals: Vec::new(),
             view,
             inspect: None,
             target: view.zoom,
@@ -423,7 +436,9 @@ impl Engine {
         let Some(p) = self.preview.take() else {
             return Ok(());
         };
-        self.drag = None;
+        if self.drag.take().is_some() {
+            self.input.clear_gesture();
+        }
         unsafe {
             KillTimer(self.canvas.surface.h, 35);
             KillTimer(self.canvas.surface.h, 36);
@@ -454,6 +469,8 @@ impl Engine {
                 && unsafe { GetForegroundWindow() } == self.canvas.surface.h
             {
                 self.desk.center(key.id, true)
+            } else if self.active && !p.arrivals.is_empty() {
+                self.desk.place_arrivals(&p.arrivals)
             } else {
                 Ok(())
             }
@@ -593,7 +610,7 @@ impl Engine {
             }
             Command::Focus(id) if self.active => {
                 self.close(false, None)?;
-                self.desk.scan();
+                self.desk.scan()?;
                 self.leave_game(Some(id));
                 self.desk.center(id, true)?;
                 self.schedule_scan();
@@ -680,10 +697,20 @@ impl Engine {
         }
         None
     }
-    fn start(&mut self, at: Point, left: bool) -> Result<()> {
-        if self.drag.is_some() {
-            return Ok(());
+    fn interrupt_drag(&mut self) {
+        if let Some(drag) = self.drag.take() {
+            if drag.left {
+                unsafe {
+                    ReleaseCapture();
+                }
+            }
+            self.dirty = self.preview.is_some();
+            self.refresh = true;
+            self.schedule_scan();
         }
+    }
+    fn start(&mut self, at: Point, left: bool) -> Result<()> {
+        self.interrupt_drag();
         // At 1:1 move compositor visuals while dragging. Sending every mouse
         // packet to a browser's HWND creates a backlog on its UI thread.
         if self.preview.is_none() {
@@ -865,7 +892,7 @@ impl Engine {
                 if let Some(p) = &mut self.preview {
                     p.view.pan(delta);
                 } else {
-                    self.desk.scan();
+                    self.desk.scan()?;
                     self.desk.view = self.desk.current_view();
                     self.leave_game(None);
                     self.desk.view.pan(delta);
@@ -1080,6 +1107,12 @@ impl Engine {
                     self.command(cmd)?;
                 }
             }
+            input::INTERRUPT => self.interrupt_drag(),
+            input::DESKTOP_SWITCH => {
+                self.input.clear_gesture();
+                self.interrupt_drag();
+                self.end_inspect();
+            }
             input::START if self.active => self.start(pos(), wp != 0)?,
             input::MOTION if self.active => {
                 self.motion(input::current() - self.desk.display.pos, wp != 0)
@@ -1174,6 +1207,12 @@ impl Engine {
                 }
             }
             WM_TIMER if on_canvas && wp == 34 => {
+                // A missing right-button release otherwise disables zoom indefinitely.
+                if self.preview.as_ref().is_some_and(|p| p.inspect.is_some())
+                    && unsafe { GetAsyncKeyState(VK_RBUTTON as i32) >= 0 }
+                {
+                    self.end_inspect();
+                }
                 if self.active && self.drag.is_none() && !self.dirty && self.desk.mode_changed() {
                     self.scan()?;
                 }
@@ -1532,7 +1571,7 @@ fn browser_motion() -> Result<()> {
     use std::time::Duration;
     let pid = std::env::var("EVERWM_TEST_BROWSER_PID")?.parse::<u32>()?;
     let mut desk = Desktop::new();
-    desk.scan_active(false);
+    desk.scan_active(false)?;
     desk.session.isolated = true;
     let selected = std::env::var("EVERWM_TEST_WINDOW_HANDLE")
         .ok()
@@ -1574,6 +1613,21 @@ fn browser_motion() -> Result<()> {
     }
     let _restore = Restore(key, original.pos);
     println!("Browser {:?} initial {:?}", class(h), original);
+    // Exercise zoom and middle-button panning after an interrupted gesture.
+    let anchor = Point::new(280, 180);
+    e.prefs.smooth = false;
+    e.start(anchor, false)?;
+    e.motion(anchor + Point::new(30, 25), false);
+    e.interrupt_drag();
+    e.start(anchor, false)?;
+    e.end(anchor - Point::new(30, 25), false)?;
+    e.zoom(anchor, -3.)?;
+    e.frame()?;
+    ensure!(e.preview.as_ref().is_some_and(|p| p.view.zoom < 0.9));
+    e.zoom(anchor, 3.)?;
+    e.frame()?;
+    ensure!(e.preview.is_none() && e.drag.is_none() && bounds(h) == Some(original));
+    e.finish_handoff();
     let mut frames = Vec::new();
     let mut ack = Vec::new();
     let start = Point::new(520, 320);

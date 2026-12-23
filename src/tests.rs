@@ -201,7 +201,7 @@ unsafe extern "system" fn fixture_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
     }
 }
 // Only the interior of our synthetic text fixture is sampled.
-fn quality_sample(area: Area, name: &str) -> Result<f64> {
+fn quality_sample(area: Area, name: &str) -> Result<(f64, u32)> {
     let (x, y) = area.pos.pixels();
     let (width, height) = area.size.pixels();
     let (width, height) = (width - 22, height - 26);
@@ -248,7 +248,11 @@ fn quality_sample(area: Area, name: &str) -> Result<f64> {
                 score += (pair[1][1] as f64 - pair[0][1] as f64).powi(2);
             }
         }
-        Ok(score)
+        // The sampled patch begins 11 pixels right and 15 below the tile.
+        let (cx, cy) = area.center().pixels();
+        let mid = ((cy - y - 15) * width + (cx - x - 11)) as usize * 3;
+        let color = u32::from_le_bytes([patch[mid], patch[mid + 1], patch[mid + 2], 0]);
+        Ok((score, color))
     }
 }
 struct Fixtures {
@@ -418,9 +422,10 @@ fn native_motion() -> Result<()> {
         DwmFlush();
         DwmFlush();
         let (x, y) = (view.project(desktop.items[0].area).center() + display.pos).pixels();
-        let dc = GetDC(null_mut());
-        let px = GetPixel(dc, x, y);
-        ReleaseDC(null_mut(), dc);
+        // Read the center pixel from the same DIB as the text measurements.
+        let mut tile = view.project(desktop.items[0].area);
+        tile.pos = tile.pos + display.pos;
+        let (_, px) = quality_sample(tile, "thumbnail")?;
         println!(
             "Thumbnail color {px:X}, expected {TEST_COLOR:X}; mode {}",
             canvas.high_quality()
@@ -458,7 +463,7 @@ fn native_motion() -> Result<()> {
             }
             let mut area = view.project(desktop.items[0].area);
             area.pos = area.pos + display.pos;
-            let score = quality_sample(area, &format!("{name}{zoom}"))?;
+            let (score, _) = quality_sample(area, &format!("{name}{zoom}"))?;
             println!("Text edge energy at {zoom}% {name}: {score}");
             scores[i] += score;
         }
@@ -588,7 +593,7 @@ fn fullscreen_roundtrip() -> Result<()> {
     let mut desk = Desktop::new();
     let scan = |desk: &mut Desktop| -> Result<()> {
         desk.session.isolated = false;
-        desk.scan_active(false);
+        desk.scan_active(false)?;
         desk.session.isolated = true;
         desk.items.retain(|e| e.key == key);
         ensure!(desk.items.len() == 1, "Game disappeared from the canvas");
@@ -654,7 +659,7 @@ fn game_motion() -> Result<()> {
     let pid = std::env::var("EVERWM_TEST_GAME_PID")?.parse::<u32>()?;
     let full = std::env::var("EVERWM_TEST_GAME_MODE")? == "fullscreen";
     let mut desk = Desktop::new();
-    desk.scan_active(false);
+    desk.scan_active(false)?;
     desk.items
         .retain(|it| it.key.pid == pid && desktop::class(it.key.hwnd()) == "Engine");
     desk.session.isolated = true;
@@ -678,7 +683,7 @@ fn game_motion() -> Result<()> {
         thread::sleep(Duration::from_millis(210));
         let pos = desk.items[0].area.pos;
         desk.session.isolated = false;
-        desk.scan_active(false);
+        desk.scan_active(false)?;
         desk.items.retain(|it| it.key == key);
         desk.session.isolated = true;
         ensure!(desk.items.len() == 1 && desk.items[0].area.pos == pos);
@@ -727,7 +732,7 @@ fn panel_and_taskmgr() -> Result<()> {
         SetPropW(h, w!("EverWM.Settings"), h);
     }
     let mut desk = Desktop::new();
-    desk.scan();
+    desk.scan()?;
     ensure!(desk.items.iter().any(|i| i.key == key), "Missing own panel");
     ensure!(
         !desk
@@ -986,5 +991,70 @@ fn travel_refresh() -> Result<()> {
     desk.undo_crop(&original);
     verify(&original)?;
     println!("Fresh pixels after four visits 9000 px apart and a lost DWM thumbnail");
+    Ok(())
+}
+
+#[test]
+#[ignore = "Run explicitly from an elevated terminal with EverWM closed"]
+fn elevated_fixture() -> Result<()> {
+    ensure!(crate::shell::elevated(), "This fixture requires UAC");
+    let fixture = Fixtures::create(1);
+    let key = fixture.keys[0];
+    unsafe {
+        SetWindowLongW(key.hwnd(), GWL_EXSTYLE, WS_EX_APPWINDOW as i32);
+        SetWindowTextW(key.hwnd(), w!("EverWM integrity test"));
+    }
+    // Leave time for the unelevated test to try a mixed batch first.
+    thread::sleep(Duration::from_secs(5));
+    let before = desktop::bounds(key.hwnd());
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .env("EVERWM_TEST_BROWSER_PID", key.pid.to_string())
+        .env("EVERWM_TEST_WINDOW_HANDLE", key.id.to_string())
+        .args([
+            "--ignored",
+            "--exact",
+            "engine::browser_motion",
+            "--nocapture",
+        ])
+        .status()?;
+    ensure!(status.success() && desktop::bounds(key.hwnd()) == before);
+    Ok(())
+}
+
+#[test]
+#[ignore = "Run unelevated while elevated_fixture is visible"]
+fn restricted_fixture() -> Result<()> {
+    let h = unsafe { FindWindowW(w!("EverWM.IsolatedFixture"), w!("EverWM integrity test")) };
+    ensure!(!h.is_null() && !crate::shell::elevated());
+    let high = Key::read(h);
+    let before = desktop::bounds(h).unwrap();
+    ensure!(!crate::shell::can_manage(high.pid));
+    let mut desk = Desktop::new();
+    desk.scan_active(false)?;
+    ensure!(desk.restricted && !desk.tracks(h));
+    desk.session.isolated = true;
+    desk.items.clear();
+    let normal = Fixtures::create(1);
+    let local = normal.keys[0];
+    for key in [high, local] {
+        let raw = desktop::bounds(key.hwnd()).unwrap();
+        desk.items.push(Entry {
+            key,
+            title: "Test".into(),
+            area: Area {
+                pos: raw.pos - desk.display.pos + Point::new(54, 28),
+                size: raw.size,
+            },
+            last: raw.pos.pixels(),
+            pinned: false,
+            resized: false,
+            full: None,
+        });
+    }
+    let old = desk.items[1].last;
+    desk.commit()?;
+    verify(&desk.items)?;
+    ensure!(desktop::bounds(h) == Some(before));
+    ensure!(desk.items[1].last == (old.0 + 54, old.1 + 28));
     Ok(())
 }

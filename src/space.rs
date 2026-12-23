@@ -89,6 +89,72 @@ impl Area {
     }
 }
 
+pub const WINDOW_GAP: f64 = 12.;
+
+// Search the edges of occupied rectangles, not a pixel grid. At each x,
+// walking the obstacles top to bottom finds the first free vertical span.
+// Allow the canvas to grow past the viewport when the monitor is full.
+pub fn free_position(work: Area, size: Point, occupied: &[Area]) -> Point {
+    let end = work.pos + work.size;
+    let limit = Point {
+        x: (end.x - size.x).max(work.pos.x),
+        y: (end.y - size.y).max(work.pos.y),
+    };
+    let mut xs = vec![work.pos.x, limit.x];
+    let mut rows = Vec::new();
+    for a in occupied {
+        let bottom = a.pos + a.size;
+        if bottom.y + WINDOW_GAP <= work.pos.y || bottom.x + WINDOW_GAP <= work.pos.x {
+            continue;
+        }
+        xs.push(bottom.x + WINDOW_GAP);
+        let left = a.pos.x - size.x - WINDOW_GAP;
+        if left >= work.pos.x {
+            xs.push(left);
+        }
+        rows.push(*a);
+    }
+    rows.sort_unstable_by(|a, b| a.pos.y.total_cmp(&b.pos.y));
+    xs.sort_unstable_by(f64::total_cmp);
+    xs.dedup();
+    let mut best = work.pos;
+    let mut score = (f64::INFINITY, f64::INFINITY);
+    for x in xs {
+        let dx = (x - limit.x).max(0.);
+        if dx > score.0 {
+            break;
+        }
+        let mut y = work.pos.y;
+        for a in &rows {
+            if a.pos.y >= y + size.y + WINDOW_GAP {
+                break;
+            }
+            if x + size.x + WINDOW_GAP > a.pos.x && x < a.pos.x + a.size.x + WINDOW_GAP {
+                y = y.max(a.pos.y + a.size.y + WINDOW_GAP);
+            }
+        }
+        let candidate = (dx + (y - limit.y).max(0.), x - work.pos.x + y - work.pos.y);
+        if candidate < score {
+            score = candidate;
+            best = Point { x, y };
+        }
+    }
+    best
+}
+
+// Pan only far enough to reveal a new window. Keep the title bar accessible
+// if an application is wider or taller than the work area.
+pub fn reveal(work: Area, window: Area) -> Point {
+    let shift = |start: f64, room: f64, at: f64, size: f64| {
+        let delta = at - start;
+        delta.min(0.) + (delta - (room - size).max(0.)).max(0.)
+    };
+    Point {
+        x: shift(work.pos.x, work.size.x, window.pos.x, window.size.x),
+        y: shift(work.pos.y, work.size.y, window.pos.y, window.size.y),
+    }
+}
+
 pub const MIN_ZOOM: f64 = 0.05;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
@@ -202,6 +268,52 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn new_windows_find_gaps_before_expanding_the_canvas() {
+        let work = Area {
+            pos: Point::new(-1920, -120),
+            size: Point::new(1920, 1040),
+        };
+        let size = Point::new(420, 265);
+        let mut taken = Vec::new();
+        for n in 0..24 {
+            let pos = free_position(work, size, &taken);
+            let area = Area { pos, size };
+            if n < 12 {
+                assert_eq!(reveal(work, area), Point::ZERO);
+            } else {
+                assert_ne!(reveal(work, area), Point::ZERO);
+            }
+            for a in &taken {
+                let d = a.pos - pos;
+                assert!(d.x.abs() >= size.x + WINDOW_GAP || d.y.abs() >= size.y + WINDOW_GAP);
+            }
+            taken.push(area);
+        }
+        assert_eq!(taken[1].pos.y - taken[0].pos.y, size.y + WINDOW_GAP);
+        let hole = taken.remove(5);
+        taken.reverse();
+        assert_eq!(free_position(work, size, &taken), hole.pos);
+    }
+
+    #[test]
+    fn large_window_and_zoomed_canvas_keep_world_spacing() {
+        let view = View {
+            origin: Point::new(98540, -72140),
+            zoom: 0.25,
+        };
+        let work = Area {
+            pos: view.world(Point::new(10, 0)),
+            size: Point::new(800, 600).scale(1. / view.zoom),
+        };
+        let size = Point::new(1600, 2500);
+        let pos = free_position(work, size, &[work]);
+        assert_eq!(pos.x, work.pos.x + work.size.x + WINDOW_GAP);
+        let shift = reveal(work, Area { pos, size });
+        assert_eq!(pos.y - shift.y, work.pos.y);
+        assert_eq!(pos.x + size.x - shift.x, work.pos.x + work.size.x);
+    }
+
     #[test]
     fn custom_dock_temporarily_overrides_taskbar() {
         for taskbar in 0..=2 {

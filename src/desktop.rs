@@ -1,9 +1,9 @@
 use crate::{
     fullscreen::{self, Fullscreen},
     session::{Key, MOVE_FLAGS, Session},
-    space::{Area, Point, View, native_position},
+    space::{Area, Point, View, free_position, native_position, reveal},
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use std::ptr::null_mut;
 use windows_sys::Win32::{Foundation::*, Graphics::Dwm::*, UI::WindowsAndMessaging::*};
 
@@ -237,7 +237,8 @@ pub struct Desktop {
     sleeping: Vec<Entry>,
     moves: Vec<Move>,
     ready: bool,
-    cascade: usize,
+    fixed: Vec<Area>,
+    pub restricted: bool,
     ignored_at_start: Vec<Key>,
 }
 fn pointer_work_area() -> Area {
@@ -263,41 +264,6 @@ fn pointer_work_area() -> Area {
     }
 }
 
-fn cascade_position(work: Area, size: Point, slot: usize) -> Point {
-    let axis = |room: f64| {
-        let room = room.max(0.);
-        let step = 32f64.min(room / 4.);
-        (room * 0.5 + (slot as f64 - 2.) * step).round()
-    };
-    work.pos
-        + Point {
-            x: axis(work.size.x - size.x),
-            y: axis(work.size.y - size.y),
-        }
-}
-
-#[test]
-fn cascade_on_left_monitor() {
-    let work = Area {
-        pos: Point::new(-1920, -120),
-        size: Point::new(1920, 1040),
-    };
-    let size = Point::new(800, 600);
-    let first = cascade_position(work, size, 0);
-    assert_eq!(cascade_position(work, size, 1) - first, Point::new(32, 32));
-    assert_eq!(cascade_position(work, Point::new(3000, 2000), 3), work.pos);
-    for slot in 0..5 {
-        let p = cascade_position(work, size, slot);
-        assert!(work.contains(p) && work.contains(p + size));
-        let view = View {
-            origin: Point::new(98540, -72140),
-            zoom: 0.1,
-        };
-        let center = p + size.scale(0.5) - work.pos;
-        let pos = view.world(center) - size.scale(0.5);
-        assert_eq!(view.project(Area { pos, size }).center(), center);
-    }
-}
 pub type Move = (Key, (i32, i32), (i32, i32), Option<(i32, i32)>);
 fn geometry(size: Option<(i32, i32)>) -> (i32, i32, u32) {
     match size {
@@ -313,8 +279,8 @@ impl Desktop {
             ..Self::default()
         }
     }
-    pub fn scan(&mut self) {
-        self.scan_active(true);
+    pub fn scan(&mut self) -> Result<()> {
+        self.scan_active(true)
     }
     pub fn tracks(&self, h: HWND) -> bool {
         let key = Key::read(h);
@@ -323,14 +289,87 @@ impl Desktop {
             .chain(&self.sleeping)
             .any(|e| e.key == key)
     }
-    pub fn scan_active(&mut self, active: bool) {
-        self.discover(active && self.ready);
+    pub fn scan_active(&mut self, active: bool) -> Result<()> {
+        let fresh = self.discover(active && self.ready);
         self.ready = active;
+        self.place_new(&fresh)
     }
-    fn discover(&mut self, place: bool) {
-        if self.session.isolated {
+
+    fn place_new(&mut self, fresh: &[usize]) -> Result<()> {
+        if !fresh.is_empty() {
+            let mut view = self.view;
+            self.arrange_new(fresh, &mut view);
+            self.view = view;
+            self.commit()?;
+        }
+        Ok(())
+    }
+
+    fn arrange_new(&mut self, fresh: &[usize], view: &mut View) {
+        if fresh.is_empty() {
             return;
         }
+        let work = pointer_work_area();
+        let mut occupied: Vec<_> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(index, it)| !it.pinned && !fresh.contains(index))
+            .map(|(_, it)| it.area)
+            .collect();
+        let mut fixed = self.fixed.clone();
+        fixed.extend(self.items.iter().filter(|it| it.pinned).map(|it| Area {
+            pos: Point::new(it.last.0, it.last.1),
+            size: it.area.size,
+        }));
+        // Enumeration is front to back. Give the foreground window the last
+        // pan when several applications become visible in the same scan.
+        for &index in fresh.iter().rev() {
+            let world = |area: Area| Area {
+                pos: view.world(area.pos - self.display.pos),
+                size: area.size.scale(1. / view.zoom),
+            };
+            let viewport = world(work);
+            let count = occupied.len();
+            occupied.extend(fixed.iter().copied().map(world));
+            let it = &mut self.items[index];
+            it.area.pos = free_position(viewport, it.area.size, &occupied);
+            let shift = reveal(viewport, it.area);
+            if view.zoom == 1. && unsafe { IsZoomed(it.key.hwnd()) != 0 } {
+                // Keep a newly maximized window on its monitor and move the
+                // camera to its free tile instead of unmaximizing on launch.
+                view.origin = it.area.pos - (Point::new(it.last.0, it.last.1) - self.display.pos);
+            } else if shift != Point::ZERO && !fixed.is_empty() {
+                // Pinned windows do not move with the camera.
+                let anchor = free_position(viewport, it.area.size, &occupied[count..]);
+                if reveal(
+                    viewport,
+                    Area {
+                        pos: anchor,
+                        size: it.area.size,
+                    },
+                ) == Point::ZERO
+                {
+                    view.origin = view.origin + (it.area.pos - anchor);
+                } else {
+                    view.origin = view.origin + shift;
+                }
+            } else {
+                view.origin = view.origin + shift;
+            }
+            occupied.truncate(count);
+            occupied.push(it.area);
+        }
+    }
+
+    fn discover(&mut self, place: bool) -> Vec<usize> {
+        let mut fresh = Vec::new();
+        if self.session.isolated {
+            return fresh;
+        }
+        self.fixed.clear();
+        self.restricted = false;
+        let mut access = std::collections::HashMap::new();
         let mut all = Vec::<Key>::new();
         unsafe {
             EnumWindows(Some(collect), (&mut all as *mut Vec<Key>) as isize);
@@ -351,13 +390,22 @@ impl Desktop {
             let Some(full) = eligible(h, prior_full) else {
                 continue;
             };
-            if task_manager(h, key.pid) {
-                continue;
-            }
-            let Some(mut raw) = bounds(h) else {
+            let Some(raw) = bounds(h) else {
                 continue;
             };
             if full.is_none() && (raw.size.x < 64. || raw.size.y < 40.) {
+                continue;
+            }
+            let excluded = task_manager(h, key.pid);
+            if excluded
+                || !*access
+                    .entry(key.pid)
+                    .or_insert_with(|| crate::shell::can_manage(key.pid))
+            {
+                if unsafe { IsIconic(h) == 0 } {
+                    self.fixed.push(raw);
+                    self.restricted |= !excluded;
+                }
                 continue;
             }
             // GetWindowText on another thread in this process sends WM_GETTEXT
@@ -400,34 +448,20 @@ impl Desktop {
                 });
                 continue;
             }
-            if prev.is_none()
+            let new_window = place
+                && prev.is_none()
                 && !self.ignored_at_start.contains(&key)
-                && place
-                && unsafe { IsZoomed(h) == 0 }
-            {
-                let work = pointer_work_area();
-                // Keep fullscreen applications and existing windows in place.
-                if raw.size.x < work.size.x
-                    || raw.size.y < work.size.y
-                    || !(Area {
-                        pos: raw.pos - work.pos,
-                        size: raw.size,
-                    })
-                    .visible(work.size)
-                {
-                    let target = cascade_position(work, raw.size, self.cascade);
-                    let (x, y) = target.pixels();
-                    if unsafe { SetWindowPos(h, null_mut(), x, y, 0, 0, MOVE_FLAGS) } != 0 {
-                        raw.pos = target;
-                        self.cascade = (self.cascade + 1) % 5;
-                    }
-                }
+                && key.pid != std::process::id()
+                && unsafe { GetWindow(h, GW_OWNER).is_null() }
+                && class(h) != "#32770";
+            if new_window {
+                fresh.push(next.len());
             }
             let mut area = Area {
                 pos: raw.pos - self.display.pos,
                 size: raw.size,
             };
-            if prev.is_none() && !area.visible(self.display.size) {
+            if !new_window && prev.is_none() && !area.visible(self.display.size) {
                 if !place && !self.ignored_at_start.contains(&key) {
                     self.ignored_at_start.push(key);
                 }
@@ -473,14 +507,19 @@ impl Desktop {
             next[index].area.pos = pos;
         }
         self.items = next;
+        fresh
     }
 
     // Keep edits and their cancellation snapshots paired by identity. A live
     // scan sees physical source HWNDs, which may be parked under the canvas.
-    pub fn sync_preview(&mut self, view: View, original: &mut Vec<Entry>) -> bool {
+    pub fn sync_preview(
+        &mut self,
+        view: &mut View,
+        original: &mut Vec<Entry>,
+        arrivals: &mut Vec<Key>,
+    ) -> bool {
         let previous = self.items.clone();
-        let sleeping: Vec<_> = self.sleeping.iter().map(|it| it.key).collect();
-        self.scan();
+        let fresh = self.discover(self.ready);
         let changed = !previous
             .iter()
             .map(|i| (i.key, i.full))
@@ -503,15 +542,22 @@ impl Desktop {
                 *it = previous[i].clone();
             } else {
                 saved.push(it.clone());
-                if it.full.is_none() && !it.pinned && !sleeping.contains(&it.key) {
-                    let physical = Point::new(it.last.0, it.last.1) - self.display.pos;
-                    let half = it.area.size.scale(0.5);
-                    it.area.pos = view.world(physical + half) - half;
-                }
             }
         }
+        arrivals.extend(fresh.iter().map(|&i| self.items[i].key));
+        self.arrange_new(&fresh, view);
         *original = saved;
         changed
+    }
+    pub fn place_arrivals(&mut self, arrivals: &[Key]) -> Result<()> {
+        let fresh: Vec<_> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| it.full.is_none() && !it.pinned && arrivals.contains(&it.key))
+            .map(|(i, _)| i)
+            .collect();
+        self.place_new(&fresh)
     }
     pub fn pin(&mut self, id: usize) -> Result<()> {
         if let Some(it) = self.items.iter_mut().find(|it| it.key.id == id) {
@@ -536,8 +582,7 @@ impl Desktop {
         self.ready = false;
         self.ignored_at_start.clear();
         self.view = View::default();
-        self.scan();
-        Ok(())
+        self.scan()
     }
     // Some applications only paint the portion intersecting a physical
     // monitor. Once the overview is stationary, align that portion with the
@@ -654,24 +699,22 @@ impl Desktop {
         if self.moves.is_empty() {
             return Ok(());
         }
+        let requested = self.moves.len();
         self.session.protect(&mut self.moves)?;
-        let mut failed = 0;
-        // Maximized windows ignore position-only moves. First leave that
-        // state without activating the app and preserve its pixel dimensions.
-        // The session has already saved both normal and maximized placement.
-        for &(key, _, to, _) in &self.moves {
-            if unsafe { IsZoomed(key.hwnd()) } != 0 && !release_maximized(key, to) {
-                failed += 1;
-            }
-        }
+        // A disappearing, locked or maximized window must not roll back
+        // successful moves or poison the handoff for unrelated applications.
+        self.moves.retain(|&(key, _, to, _)| {
+            key.alive() && (unsafe { IsZoomed(key.hwnd()) } == 0 || release_maximized(key, to))
+        });
         let batched = apply_batch(&self.moves);
-        for &(key, _, to, size) in &self.moves {
+        self.moves.retain(|&(key, _, to, size)| {
             let (w, h, flags) = geometry(size);
-            if !batched
-                && unsafe { SetWindowPos(key.hwnd(), null_mut(), to.0, to.1, w, h, flags) } == 0
+            if !key.alive()
+                || (!batched
+                    && unsafe { SetWindowPos(key.hwnd(), null_mut(), to.0, to.1, w, h, flags) }
+                        == 0)
             {
-                failed += 1;
-                continue;
+                return false;
             }
             if let Some(it) = self.items.iter_mut().find(|i| i.key == key) {
                 if size.is_some() || it.last.0 < self.display.pos.x as i32 - it.area.size.x as i32 {
@@ -680,8 +723,28 @@ impl Desktop {
                 it.last = to;
                 it.resized = false;
             }
+            true
+        });
+        if self.moves.len() != requested {
+            // Discard only the uncommitted geometry, including any rejected resize.
+            for it in &mut self.items {
+                if !it.pinned
+                    && it.full.is_none()
+                    && (it.resized
+                        || native_position(self.view.project(it.area), self.display) != it.last)
+                    && it.key.alive()
+                    && unsafe { IsIconic(it.key.hwnd()) == 0 }
+                    && let Some(raw) = bounds(it.key.hwnd())
+                {
+                    it.area = Area {
+                        pos: self.view.world(raw.pos - self.display.pos),
+                        size: raw.size,
+                    };
+                    it.last = raw.pos.pixels();
+                    it.resized = false;
+                }
+            }
         }
-        ensure!(failed == 0, "Windows запретила перемещение окон ({failed})");
         Ok(())
     }
 

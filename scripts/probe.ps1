@@ -58,8 +58,10 @@ $off=[Windows.Forms.SystemInformation]::VirtualScreen.Right+3000
 try {
     $a=New-Probe $off 50
     $b=New-Probe $off 50
-    $normal=$work.Contains($a.Bounds) -and $work.Contains($b.Bounds) -and $a.Location -ne $b.Location
-    Write-Output "visible cascade=$normal first=$($a.Bounds) second=$($b.Bounds)"
+    $bounds=$a.Bounds
+    $bounds.Inflate(12,12)
+    $normal=$work.Contains($b.Bounds) -and !$bounds.IntersectsWith($b.Bounds)
+    Write-Output "window spacing=$normal first=$($a.Bounds) second=$($b.Bounds)"
     $old=[Windows.Forms.Cursor]::Position
     $b.Location=[Drawing.Point]::new(($old.X-210),($old.Y-130))
     $b.TopMost=$true
